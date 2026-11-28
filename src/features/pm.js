@@ -10,6 +10,99 @@ import { getValidActiveTeams } from '../core/dynamicRoles.js';
 
 const log = createLogger('pm');
 
+export function classifyRepoError(e) {
+  const status = typeof e?.status === 'number' ? e.status : null;
+  const code = typeof e?.code === 'string' ? e.code.slice(0, 50) : null;
+  const name = typeof e?.name === 'string' ? e.name.slice(0, 50) : 'Error';
+
+  if (status === 404) {
+    return {
+      category: 'not_found_or_forbidden',
+      status: 404,
+      code,
+      name,
+      error: 'Repository not found or GitHub App lacks read access (HTTP 404)',
+      userMessage: 'The repository was not found or the IPDC GitHub App has no access to it. Ask an administrator to grant the app read access to this repository.',
+    };
+  }
+
+  if (status === 401 || code === 'ERR_OSSL_UNSUPPORTED') {
+    return {
+      category: 'auth_failure',
+      status,
+      code,
+      name,
+      error: code === 'ERR_OSSL_UNSUPPORTED'
+        ? 'OpenSSL unsupported private key format'
+        : 'GitHub authentication failed (HTTP 401)',
+      userMessage: 'GitHub authentication failed. Please ask an administrator to check the GitHub App credentials.',
+    };
+  }
+
+  if (status !== null && status >= 500 && status < 600) {
+    return {
+      category: 'server_error',
+      status,
+      code,
+      name,
+      error: `GitHub server error (HTTP ${status})`,
+      userMessage: 'GitHub service error. GitHub may be experiencing issues; try again shortly.',
+    };
+  }
+
+  if (
+    (code && ['ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'ECONNREFUSED'].includes(code)) ||
+    name === 'AbortError' ||
+    name === 'FetchError'
+  ) {
+    return {
+      category: 'network_error',
+      status: null,
+      code: code || name,
+      name,
+      error: `Network connectivity failure (${code || name})`,
+      userMessage: 'GitHub could not be reached due to a network connection error. Try again shortly.',
+    };
+  }
+
+  return {
+    category: 'lookup_failed',
+    status,
+    code,
+    name,
+    error: 'GitHub repository verification failed',
+    userMessage: 'GitHub could not verify this repository. Check that the repository exists and try again shortly.',
+  };
+}
+
+async function recordRepoFailure({ audit, pmId, actorId, attemptedRepo, category, status, code, name, error }) {
+  log.warn(`Repository configuration failed for PM ${pmId} on "${attemptedRepo}": [${category}] ${error}`, {
+    name: name || 'Error',
+    code: code || null,
+    status: typeof status === 'number' ? status : null,
+  });
+  try {
+    await audit.log({
+      action: 'pm.repo_change_failed',
+      actorId,
+      level: 'warn',
+      details: {
+        pmId,
+        attemptedRepo,
+        category,
+        status: typeof status === 'number' ? status : null,
+        code: code || null,
+        error,
+      },
+    });
+  } catch (auditErr) {
+    log.warn('audit log dispatch failed on repo failure', {
+      name: typeof auditErr?.name === 'string' ? auditErr.name.slice(0, 50) : 'Error',
+      message: truncate(String(auditErr?.message || ''), 100),
+    });
+  }
+}
+
 export function pmPanelPayload(pm) {
   return {
     embeds: [embed({
@@ -65,12 +158,60 @@ export function register(router, ctx) {
     await i.deferReply({ flags: 64 });
     const pm = await load(i, pmId, 'repo.change'); if (!pm) return;
     const ref = parseRepoRef(i.fields.getTextInputValue('repo'));
-    if (!ref) return say(i, { embeds: [errEmbed('Enter a repository as owner/name or a github.com URL.')] });
-    let info;
-    try { info = await ctx.github.getRepo(ref.owner, ref.name); } catch (e) {
-      return say(i, { embeds: [errEmbed(e.status === 404 ? 'The repository was not found or the IPDC GitHub App has no access to it. Ask an administrator to grant the app read access to this repository.' : 'GitHub could not be reached. Try again shortly.')] });
+    if (!ref) {
+      const failure = {
+        category: 'invalid_format',
+        status: null,
+        code: null,
+        name: 'ValidationError',
+        error: 'Invalid repository format (expected owner/name or github.com URL)',
+        userMessage: 'Enter a repository as owner/name or a github.com URL.',
+      };
+      await recordRepoFailure({
+        audit,
+        pmId,
+        actorId: i.user.id,
+        attemptedRepo: '<invalid-format>',
+        ...failure,
+      });
+      return say(i, { embeds: [errEmbed(failure.userMessage)] });
     }
-    if (info.archived) return say(i, { embeds: [errEmbed('That repository is archived.')] });
+
+    const attempted = `${ref.owner}/${ref.name}`.slice(0, 80);
+    let info;
+    try {
+      info = await ctx.github.getRepo(ref.owner, ref.name);
+    } catch (e) {
+      const failure = classifyRepoError(e);
+      await recordRepoFailure({
+        audit,
+        pmId,
+        actorId: i.user.id,
+        attemptedRepo: attempted,
+        ...failure,
+      });
+      return say(i, { embeds: [errEmbed(failure.userMessage)] });
+    }
+
+    if (info.archived) {
+      const failure = {
+        category: 'archived',
+        status: null,
+        code: null,
+        name: 'ValidationError',
+        error: 'Repository is archived',
+        userMessage: 'That repository is archived.',
+      };
+      await recordRepoFailure({
+        audit,
+        pmId,
+        actorId: i.user.id,
+        attemptedRepo: attempted,
+        ...failure,
+      });
+      return say(i, { embeds: [errEmbed(failure.userMessage)] });
+    }
+
     const prev = pm.repo ? `${pm.repo.owner}/${pm.repo.name}` : null;
     await state.updatePm(pmId, { repo: { owner: info.owner, name: info.name, url: info.url, defaultBranch: info.defaultBranch, private: info.private, setAt: Date.now(), setBy: i.user.id } });
     await audit.log({ action: 'pm.repo_changed', actorId: i.user.id, details: { pmId, from: prev, to: info.fullName } });

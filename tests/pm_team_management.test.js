@@ -545,3 +545,323 @@ test('15. Admin Role-to-PM Mapping supports > 200 teams across 3 pages and enfor
   const pmAfterSubmit = await state.getPm(pm.id);
   assert.equal(pmAfterSubmit.teamIds.length, 210, 'Global assignment invariant enforced: all 210 active teams assigned');
 });
+
+test('16. pm:repom records pm.repo_change_failed on invalid repository format and leaves repo unchanged', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Alpha PM', discordUserId: 'user_alpha' });
+
+  const iRepom = inter('user_alpha', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'malformed-repo-no-slash' },
+  });
+  await run('modal', iRepom);
+
+  const emb = getEmbed(iRepom);
+  assert.match(emb.description, /Enter a repository as owner\/name or a github\.com URL/);
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.repo, null);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 1);
+  assert.equal(auditEvents[0].actorId, 'user_alpha');
+  assert.equal(auditEvents[0].details.pmId, pm.id);
+  assert.equal(auditEvents[0].details.category, 'invalid_format');
+  assert.equal(auditEvents[0].details.attemptedRepo, '<invalid-format>');
+  assert.equal(auditEvents[0].details.status, null);
+  assert.equal(auditEvents[0].details.code, null);
+});
+
+test('17. pm:repom records pm.repo_change_failed with not_found_or_forbidden on HTTP 404', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Beta PM', discordUserId: 'user_beta' });
+  ctx.github.getRepo = async () => {
+    const err = new Error('Not Found');
+    err.status = 404;
+    throw err;
+  };
+
+  const iRepom = inter('user_beta', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/nonexistent' },
+  });
+  await run('modal', iRepom);
+
+  const emb = getEmbed(iRepom);
+  assert.match(emb.description, /The repository was not found or the IPDC GitHub App has no access to it/);
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.repo, null);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 1);
+  assert.equal(auditEvents[0].details.pmId, pm.id);
+  assert.equal(auditEvents[0].details.category, 'not_found_or_forbidden');
+  assert.equal(auditEvents[0].details.status, 404);
+  assert.equal(auditEvents[0].details.attemptedRepo, 'org/nonexistent');
+  assert.equal(auditEvents[0].details.error, 'Repository not found or GitHub App lacks read access (HTTP 404)');
+});
+
+test('18. pm:repom records pm.repo_change_failed with auth_failure on HTTP 401 and ERR_OSSL_UNSUPPORTED', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Gamma PM', discordUserId: 'user_gamma' });
+
+  // Test 401
+  ctx.github.getRepo = async () => {
+    const err = new Error('Bad credentials');
+    err.status = 401;
+    throw err;
+  };
+  const iRepom401 = inter('user_gamma', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/auth-repo' },
+  });
+  await run('modal', iRepom401);
+
+  const emb401 = getEmbed(iRepom401);
+  assert.match(emb401.description, /GitHub authentication failed/);
+
+  // Test ERR_OSSL_UNSUPPORTED
+  ctx.github.getRepo = async () => {
+    const err = new Error('error:1E08010C:DECODER routines::unsupported');
+    err.code = 'ERR_OSSL_UNSUPPORTED';
+    throw err;
+  };
+  const iRepomOssl = inter('user_gamma', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/ossl-repo' },
+  });
+  await run('modal', iRepomOssl);
+
+  const embOssl = getEmbed(iRepomOssl);
+  assert.match(embOssl.description, /GitHub authentication failed/);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 2);
+
+  assert.equal(auditEvents[0].details.category, 'auth_failure');
+  assert.equal(auditEvents[0].details.status, 401);
+  assert.equal(auditEvents[0].details.error, 'GitHub authentication failed (HTTP 401)');
+
+  assert.equal(auditEvents[1].details.category, 'auth_failure');
+  assert.equal(auditEvents[1].details.code, 'ERR_OSSL_UNSUPPORTED');
+  assert.equal(auditEvents[1].details.error, 'OpenSSL unsupported private key format');
+});
+
+test('19. pm:repom records pm.repo_change_failed with server_error on HTTP 5xx', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Delta PM', discordUserId: 'user_delta' });
+  ctx.github.getRepo = async () => {
+    const err = new Error('Bad Gateway');
+    err.status = 502;
+    throw err;
+  };
+
+  const iRepom = inter('user_delta', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/server-err-repo' },
+  });
+  await run('modal', iRepom);
+
+  const emb = getEmbed(iRepom);
+  assert.match(emb.description, /GitHub service error/);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 1);
+  assert.equal(auditEvents[0].details.category, 'server_error');
+  assert.equal(auditEvents[0].details.status, 502);
+  assert.equal(auditEvents[0].details.error, 'GitHub server error (HTTP 502)');
+});
+
+test('20. pm:repom records pm.repo_change_failed with network_error on timeout or socket drop', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Epsilon PM', discordUserId: 'user_epsilon' });
+
+  // Timeout code
+  ctx.github.getRepo = async () => {
+    const err = new Error('connect ETIMEDOUT');
+    err.code = 'ETIMEDOUT';
+    throw err;
+  };
+  const iRepomTimeout = inter('user_epsilon', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/timeout-repo' },
+  });
+  await run('modal', iRepomTimeout);
+
+  const embTimeout = getEmbed(iRepomTimeout);
+  assert.match(embTimeout.description, /network connection error/);
+
+  // AbortError name
+  ctx.github.getRepo = async () => {
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    throw err;
+  };
+  const iRepomAbort = inter('user_epsilon', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/abort-repo' },
+  });
+  await run('modal', iRepomAbort);
+
+  const embAbort = getEmbed(iRepomAbort);
+  assert.match(embAbort.description, /network connection error/);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 2);
+  assert.equal(auditEvents[0].details.category, 'network_error');
+  assert.equal(auditEvents[0].details.code, 'ETIMEDOUT');
+  assert.equal(auditEvents[1].details.category, 'network_error');
+  assert.equal(auditEvents[1].details.code, 'AbortError');
+});
+
+test('21. pm:repom records pm.repo_change_failed with archived when repository is archived', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Zeta PM', discordUserId: 'user_zeta' });
+  ctx.github.getRepo = async (o, n) => ({
+    fullName: `${o}/${n}`,
+    owner: o,
+    name: n,
+    archived: true,
+  });
+
+  const iRepom = inter('user_zeta', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/archived-repo' },
+  });
+  await run('modal', iRepom);
+
+  const emb = getEmbed(iRepom);
+  assert.match(emb.description, /That repository is archived/);
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.repo, null);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 1);
+  assert.equal(auditEvents[0].details.category, 'archived');
+  assert.equal(auditEvents[0].details.attemptedRepo, 'org/archived-repo');
+  assert.equal(auditEvents[0].details.error, 'Repository is archived');
+});
+
+test('22. pm:repom preserves existing repository configuration when subsequent repository update fails', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const initialRepo = {
+    owner: 'current-org',
+    name: 'active-project',
+    url: 'https://github.com/current-org/active-project',
+    defaultBranch: 'main',
+    private: false,
+    setAt: 1700000000000,
+    setBy: 'admin_prev',
+  };
+
+  const pm = await state.createPm({ name: 'Active PM', discordUserId: 'user_active' });
+  await state.updatePm(pm.id, { repo: initialRepo });
+
+  ctx.github.getRepo = async () => {
+    const err = new Error('Not Found');
+    err.status = 404;
+    throw err;
+  };
+
+  const iRepom = inter('user_active', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'target-org/non-existent-repo' },
+  });
+  await run('modal', iRepom);
+
+  // Assert state remains completely unchanged
+  const freshPm = await state.getPm(pm.id);
+  assert.deepEqual(freshPm.repo, initialRepo);
+
+  // Assert pm.repo_change_failed logged and pm.repo_changed not logged
+  const auditLogs = await env.store.list('audit');
+  assert.ok(auditLogs.some((a) => a.action === 'pm.repo_change_failed' && a.details.attemptedRepo === 'target-org/non-existent-repo'));
+  assert.equal(auditLogs.some((a) => a.action === 'pm.repo_changed'), false);
+});
+
+test('23. pm:repom audit reliability: verifies store persistence, sink delivery, and sink-failure resilience', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Audit PM', discordUserId: 'user_audit' });
+
+  // 1. Separate verification of Discord sink delivery
+  const capturedSink = [];
+  env.audit.setSink(async (entry) => {
+    capturedSink.push(entry);
+  });
+
+  ctx.github.getRepo = async () => {
+    const err = new Error('Not Found');
+    err.status = 404;
+    throw err;
+  };
+
+  const iRepom1 = inter('user_audit', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'test-org/sink-test-repo' },
+  });
+  await run('modal', iRepom1);
+
+  // Check store persistence
+  const storedAudits = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(storedAudits.length, 1);
+  assert.equal(storedAudits[0].details.category, 'not_found_or_forbidden');
+
+  // Check Discord sink delivery
+  assert.equal(capturedSink.length, 1);
+  assert.equal(capturedSink[0].action, 'pm.repo_change_failed');
+  assert.equal(capturedSink[0].details.attemptedRepo, 'test-org/sink-test-repo');
+
+  // 2. Resilience when Discord sink fails
+  env.audit.setSink(async () => {
+    throw new Error('Discord audit channel rate limit 429');
+  });
+
+  ctx.github.getRepo = async () => {
+    const err = new Error('Service Unavailable');
+    err.status = 503;
+    throw err;
+  };
+
+  const iRepom2 = inter('user_audit', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'test-org/sink-failure-repo' },
+  });
+  // Modal execution must complete cleanly without throwing an unhandled exception
+  await run('modal', iRepom2);
+
+  const emb = getEmbed(iRepom2);
+  assert.match(emb.description, /GitHub service error/);
+
+  // Stored audits now have both events (store persistence succeeds even when sink fails)
+  const storedAuditsAfter = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(storedAuditsAfter.length, 2);
+  assert.equal(storedAuditsAfter[1].details.category, 'server_error');
+
+  // PM repository was never saved
+  const freshPm = await state.getPm(pm.id);
+  assert.equal(freshPm.repo, null);
+});
+
+test('24. pm:repom records pm.repo_change_failed with lookup_failed and generic error for unclassified errors', async () => {
+  const { ctx, env, run, inter } = await setupEnv();
+  const { state } = env;
+  const pm = await state.createPm({ name: 'Theta PM', discordUserId: 'user_theta' });
+
+  ctx.github.getRepo = async () => {
+    const err = new Error('Unexpected internal parser failure with sensitive token ghp_123456');
+    throw err;
+  };
+
+  const iRepom = inter('user_theta', [], `pm:repom:${pm.id}`, {
+    fields: { getTextInputValue: () => 'org/unknown-err-repo' },
+  });
+  await run('modal', iRepom);
+
+  const emb = getEmbed(iRepom);
+  assert.match(emb.description, /GitHub could not verify this repository/);
+
+  const auditEvents = (await env.store.list('audit')).filter((a) => a.action === 'pm.repo_change_failed');
+  assert.equal(auditEvents.length, 1);
+  assert.equal(auditEvents[0].details.category, 'lookup_failed');
+  assert.equal(auditEvents[0].details.error, 'GitHub repository verification failed');
+  assert.equal(auditEvents[0].details.attemptedRepo, 'org/unknown-err-repo');
+});
