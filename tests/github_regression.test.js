@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Monitoring } from '../src/github/monitoring.js';
 import { GitHubClient } from '../src/github/client.js';
+import { Activity } from '../src/github/activity.js';
 import { MemoryStore } from '../src/storage/memory.js';
 import { State } from '../src/core/state.js';
 import { Audit } from '../src/core/audit.js';
@@ -814,4 +815,64 @@ test('GitHubClient: verifyUser aborts immediately on ERR_OSSL_UNSUPPORTED withou
 
   assert.equal(calls, 1, 'verifyUser made exactly 1 attempt and failed immediately');
   assert.ok(Date.now() - t0 < 200, 'verifyUser threw without sleep delay');
+});
+
+test('Activity.summarize: handles server-wide summary payload without branches property', async () => {
+  const snaps = [
+    {
+      ok: true,
+      pmId: 'pm1',
+      pmName: 'Team 1',
+      commits: [
+        { sha: 'c1', message: 'feat: add login', date: new Date().toISOString(), authorLogin: 'dev1', userId: 'u1', branches: ['main'] },
+      ],
+      pulls: [
+        { state: 'open', updatedAt: new Date().toISOString(), userId: 'u1' },
+      ],
+      branches: [{ name: 'main' }],
+    },
+    {
+      ok: true,
+      pmId: 'pm2',
+      pmName: 'Team 2',
+      commits: [
+        { sha: 'c2', message: 'fix: typo', date: new Date(Date.now() - 2 * 86400000).toISOString(), authorLogin: 'dev2', userId: 'u2', branches: ['dev'] },
+      ],
+      pulls: [
+        { state: 'merged', updatedAt: new Date().toISOString(), userId: 'u2' },
+      ],
+      branches: [{ name: 'dev' }],
+    },
+  ];
+
+  // Exact payload constructed in Monitoring.publish (src/github/monitoring.js:178)
+  const serverPayload = {
+    ok: true,
+    repo: 'all PM repositories',
+    commits: snaps.flatMap((d) => (d.ok ? d.commits : [])),
+    pulls: snaps.flatMap((d) => (d.ok ? d.pulls : [])),
+  };
+
+  // Must not throw TypeError (Cannot read properties of undefined reading 'length')
+  const summary = Activity.summarize(serverPayload);
+
+  assert.equal(summary.ok, true);
+  assert.equal(summary.branches, 0, 'reports zero branches when branches property is missing');
+  assert.equal(summary.commitsAll, 2);
+  assert.equal(summary.commits7, 2);
+  assert.equal(summary.prsOpen, 1);
+  assert.equal(summary.prsMerged7, 1);
+  assert.equal(summary.activeBranches7, 2, 'activeBranches7 correctly computes active branches from commits');
+
+  // Verify that Monitoring.aiLine succeeds with this server-wide payload
+  const { monitoring, ctx } = setupMonitoringEnv();
+  ctx.ai = {
+    summarizeActivity: async ({ repo, commits }) => ({
+      text: `Consolidated ${commits} commits across ${repo}.`,
+      provider: 'groq',
+    }),
+  };
+
+  const line = await monitoring.aiLine('server', serverPayload);
+  assert.equal(line, 'Consolidated 2 commits across all PM repositories.');
 });

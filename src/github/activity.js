@@ -57,19 +57,21 @@ export class Activity {
   /** Summaries used by dashboards. */
   static summarize(data, { now = Date.now() } = {}) {
     if (!data.ok) return { ok: false, error: data.error };
-    const c24 = Activity.within(data.commits, 'date', DAY, now); const c7 = Activity.within(data.commits, 'date', 7 * DAY, now);
-    const p7 = data.pulls.filter((p) => now - new Date(p.updatedAt).getTime() <= 7 * DAY);
+    const commits = data.commits || [];
+    const pulls = data.pulls || [];
+    const c24 = Activity.within(commits, 'date', DAY, now); const c7 = Activity.within(commits, 'date', 7 * DAY, now);
+    const p7 = pulls.filter((p) => now - new Date(p.updatedAt).getTime() <= 7 * DAY);
     const perMember = new Map();
-    for (const c of data.commits) {
+    for (const c of commits) {
       const k = c.userId || `ext:${(c.authorLogin || c.authorName || 'unknown').toLowerCase()}`;
       const cur = perMember.get(k) || { userId: c.userId, login: c.authorLogin || c.authorName, commits: 0, commits7: 0, last: 0 };
       cur.commits++; if (now - new Date(c.date) <= 7 * DAY) cur.commits7++;
       cur.last = Math.max(cur.last, new Date(c.date).getTime()); perMember.set(k, cur);
     }
     return {
-      ok: true, commits24: c24.length, commits7: c7.length, commitsAll: data.commits.length,
-      prsOpen: data.pulls.filter((p) => p.state === 'open').length, prsMerged7: p7.filter((p) => p.state === 'merged').length, prs7: p7.length,
-      branches: data.branches.length, activeBranches7: new Set(c7.flatMap((c) => c.branches)).size, perMember,
+      ok: true, commits24: c24.length, commits7: c7.length, commitsAll: commits.length,
+      prsOpen: pulls.filter((p) => p.state === 'open').length, prsMerged7: p7.filter((p) => p.state === 'merged').length, prs7: p7.length,
+      branches: (data.branches || []).length, activeBranches7: new Set(c7.flatMap((c) => c.branches || [])).size, perMember,
     };
   }
 
