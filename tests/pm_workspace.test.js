@@ -433,3 +433,93 @@ test('Audit and repair: auditPmPermissions detects missing teams and repairPmWor
   assert.equal(repairedAudit.missingGlobalTeams.length, 0, 'zero missing teams after repair');
   assert.equal(repairedAudit.pass, true, 'all checks passed after repair');
 });
+
+test('Optimization: PM workspace reconciliation creates and registers missing active team roles without redundant ensure calls', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state, reconciler } = ctx;
+
+  // Create a brand new active team that has no Discord role or registry entry
+  const tMobile = await state.createTeam({ name: 'Mobile' });
+
+  // Verify mobile team role is not in registry
+  assert.equal(await reconciler.getObjectId(KEYS.teamRole(tMobile.id)), null);
+
+  const pm = await state.createPm({ name: 'Pooja Hegde', discordUserId: 'user_pooja' });
+
+  // Spy on reconciler.run to confirm ensure-pm-role and ensure-team-role are never called
+  const reconcileCalls = [];
+  const origRun = reconciler.run.bind(reconciler);
+  reconciler.run = async (reason, opts) => {
+    reconcileCalls.push(reason);
+    return origRun(reason, opts);
+  };
+
+  const res = await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(res.ok, true);
+
+  // Assert neither ensure-pm-role nor ensure-team-role was called
+  const redundantRoleCalls = reconcileCalls.filter((r) => r.startsWith('ensure-pm-role:') || r.startsWith('ensure-team-role:'));
+  assert.deepEqual(redundantRoleCalls, [], 'No redundant ensure-pm-role or ensure-team-role calls made');
+  assert.ok(reconcileCalls.some((r) => r === `pm-workspace:${pm.id}`), 'pm-workspace was executed');
+
+  // Verify the missing team role was created in Discord and registered in registry
+  const mobileRoleId = await reconciler.getObjectId(KEYS.teamRole(tMobile.id));
+  assert.ok(mobileRoleId, 'Mobile team role ID registered in registry');
+  const roleObj = await ctx.adapter.getRole(mobileRoleId);
+  assert.equal(roleObj.name, 'Mobile');
+
+  // Verify teamRoleIds was populated from registry after reconciliation and saved in PM document
+  const pmDoc = await state.getPm(pm.id);
+  assert.equal(pmDoc.teamRoleIds[tMobile.id], mobileRoleId, 'teamRoleId for Mobile resolved and saved');
+
+  // Verify the PM team channel was created
+  const teamChId = await reconciler.getObjectId(KEYS.pmTeamText(pm.id, tMobile.id));
+  assert.ok(teamChId, 'PM mobile team text channel was created');
+  const ch = await ctx.adapter.getChannel(teamChId);
+  assert.ok(ch, 'Channel exists in adapter');
+
+  // Verify the team resource forum has permission overwrite for this team role
+  const forumId = await reconciler.getObjectId(KEYS.resourceForum(tMobile.id));
+  assert.ok(forumId, 'Team resource forum was created');
+  const forum = await ctx.adapter.getChannel(forumId);
+  assert.ok(forum.ow.has(mobileRoleId), 'Resource forum has overwrite for newly created team role');
+});
+
+test('Optimization: syncRoles: false skips workspace role application, while default callers apply roles', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state } = ctx;
+
+  const pm = await state.createPm({ name: 'Tanvi Shah', discordUserId: 'user_tanvi' });
+
+  // 1. Calling with syncRoles: false skips roles.apply()
+  ctx.appliedRoles.length = 0;
+  await provisionPmWorkspace(ctx, pm.id, { welcome: false, syncRoles: false });
+  assert.equal(ctx.appliedRoles.length, 0, 'No roles were applied when syncRoles: false');
+
+  // 2. Standalone call without syncRoles option defaults to syncRoles: true
+  await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(ctx.appliedRoles.length, 1, 'Default standalone call applied roles');
+  assert.equal(ctx.appliedRoles[0].userId, 'user_tanvi');
+});
+
+test('Optimization: failed initial role application still triggers workspace retry and queue recovery', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state } = ctx;
+
+  const pm = await state.createPm({ name: 'Simran Gill', discordUserId: 'user_simran' });
+
+  // When initial role application fails (rolesOk = false), caller passes syncRoles: true (!rolesOk)
+  // Provisioning runs workspace roles.apply as immediate retry
+  ctx.appliedRoles.length = 0;
+  await provisionPmWorkspace(ctx, pm.id, { welcome: false, syncRoles: true });
+  assert.equal(ctx.appliedRoles.length, 1, 'Workspace roles.apply executed as retry when syncRoles: true');
+  assert.equal(ctx.appliedRoles[0].userId, 'user_simran');
+
+  // If the retry also fails, queue recovery still captures the failure
+  ctx.setFailRoleApply((uid) => uid === 'user_simran');
+  const res = await provisionPmWorkspace(ctx, pm.id, { welcome: false, syncRoles: true });
+  assert.equal(res.ok, true, 'Provisioning handled gracefully on role apply failure');
+  const jobs = await ctx.store.list('queue');
+  const syncJob = jobs.find((j) => j.payload?.userId === 'user_simran');
+  assert.ok(syncJob, 'Queue job enqueued for user_simran');
+});

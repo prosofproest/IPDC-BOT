@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Monitoring } from '../src/github/monitoring.js';
+import { GitHubClient } from '../src/github/client.js';
 import { MemoryStore } from '../src/storage/memory.js';
 import { State } from '../src/core/state.js';
 import { Audit } from '../src/core/audit.js';
@@ -697,4 +698,120 @@ test('/ipdc link-github: rejects duplicate profile already linked to another mem
   // Ownership remains with Alice
   const owner = await state.githubOwner('octocat');
   assert.equal(owner?.userId, 'user_alice');
+});
+
+test('GitHubClient: ERR_OSSL_UNSUPPORTED breaks immediately without retrying', async () => {
+  const client = new GitHubClient({ enabled: false });
+  let calls = 0;
+  const err = new Error('error:03000086:digital envelope routines::unsupported');
+  err.code = 'ERR_OSSL_UNSUPPORTED';
+
+  const t0 = Date.now();
+  await assert.rejects(
+    async () => {
+      await client._call(async () => {
+        calls++;
+        throw err;
+      }, { attempts: 3 });
+    },
+    (e) => e.code === 'ERR_OSSL_UNSUPPORTED'
+  );
+
+  assert.equal(calls, 1, 'ERR_OSSL_UNSUPPORTED must fail on attempt 0 without retrying');
+  assert.ok(Date.now() - t0 < 200, 'ERR_OSSL_UNSUPPORTED broke immediately without sleeping');
+});
+
+test('GitHubClient: transient network errors without HTTP status retry with backoff', async () => {
+  const client = new GitHubClient({ enabled: false });
+  let calls = 0;
+
+  // Transient network error (no e.status, but has e.code)
+  const result = await client._call(async () => {
+    calls++;
+    if (calls < 2) {
+      const err = new Error('read ECONNRESET');
+      err.code = 'ECONNRESET';
+      throw err;
+    }
+    return { recovered: true };
+  }, { attempts: 2 });
+
+  assert.equal(calls, 2, 'Retried transient network error');
+  assert.deepEqual(result, { recovered: true });
+
+  // Transient error with e.status >= 500, ETIMEDOUT, or AbortError
+  let timeoutCalls = 0;
+  const timeoutResult = await client._call(async () => {
+    timeoutCalls++;
+    if (timeoutCalls === 1) {
+      const err = new Error('connect ETIMEDOUT');
+      err.code = 'ETIMEDOUT';
+      throw err;
+    }
+    return { timeoutRecovered: true };
+  }, { attempts: 2 });
+
+  assert.equal(timeoutCalls, 2, 'Retried ETIMEDOUT error');
+  assert.deepEqual(timeoutResult, { timeoutRecovered: true });
+});
+
+test('GitHubClient: rate-limit responses (403/429 with retry-after) are preserved and retried', async () => {
+  const client = new GitHubClient({ enabled: false });
+
+  // 429 Too Many Requests with retry-after
+  let calls429 = 0;
+  const res429 = await client._call(async () => {
+    calls429++;
+    if (calls429 === 1) {
+      const err = new Error('API rate limit exceeded');
+      err.status = 429;
+      err.response = { headers: { 'retry-after': '0.001' } };
+      throw err;
+    }
+    return { ok429: true };
+  }, { attempts: 3 });
+
+  assert.equal(calls429, 2, 'Retried 429 rate limit');
+  assert.deepEqual(res429, { ok429: true });
+
+  // 403 Forbidden with rate limit message
+  let calls403 = 0;
+  const res403 = await client._call(async () => {
+    calls403++;
+    if (calls403 === 1) {
+      const err = new Error('rate limit reached');
+      err.status = 403;
+      err.response = { headers: { 'retry-after': '0.001' } };
+      throw err;
+    }
+    return { ok403: true };
+  }, { attempts: 3 });
+
+  assert.equal(calls403, 2, 'Retried 403 rate limit');
+  assert.deepEqual(res403, { ok403: true });
+});
+
+test('GitHubClient: verifyUser aborts immediately on ERR_OSSL_UNSUPPORTED without wasting retry attempts', async () => {
+  const client = new GitHubClient({ enabled: false });
+  let calls = 0;
+
+  client.octokit.users = {
+    getByUsername: async () => {
+      calls++;
+      const err = new Error('unsupported algorithm');
+      err.code = 'ERR_OSSL_UNSUPPORTED';
+      throw err;
+    },
+  };
+
+  const t0 = Date.now();
+  await assert.rejects(
+    async () => {
+      await client.verifyUser('some-user');
+    },
+    (e) => e.code === 'ERR_OSSL_UNSUPPORTED'
+  );
+
+  assert.equal(calls, 1, 'verifyUser made exactly 1 attempt and failed immediately');
+  assert.ok(Date.now() - t0 < 200, 'verifyUser threw without sleep delay');
 });

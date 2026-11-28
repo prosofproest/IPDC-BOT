@@ -5,10 +5,13 @@ const log = createLogger('lock');
 /**
  * Global IPDC Lock Hierarchy (Enforce strict ascending acquisition order):
  *
- * 1. Global: 'reconcile'
- * 2. PMs:    'pm:<pmId>'         (lexicographically sorted if multiple)
- * 3. Teams:  'team:<teamId>'     (lexicographically sorted if multiple)
- * 4. Members:'member:<userId>'   (lexicographically sorted if multiple)
+ * 1. Global:      'reconcile'
+ * 2. PMs:         'pm:<pmId>'            (lexicographically sorted if multiple)
+ * 3. Teams:       'team:<teamId>'        (lexicographically sorted if multiple)
+ * 4. Members:     'member:<userId>'      (lexicographically sorted if multiple)
+ * 5. GitHub:      'github:<username>'    (lexicographically sorted if multiple)
+ * 6. Role ensure: 'role-ensure:<roleId>' (lexicographically sorted if multiple)
+ * 7. Unknown:     7
  *
  * All multi-resource operations MUST acquire locks in this exact order.
  * All releases MUST occur in reverse order.
@@ -18,7 +21,9 @@ export function getLockPriority(key) {
   if (key.startsWith('pm:')) return 2;
   if (key.startsWith('team:')) return 3;
   if (key.startsWith('member:')) return 4;
-  return 5;
+  if (key.startsWith('github:')) return 5;
+  if (key.startsWith('role-ensure:')) return 6;
+  return 7;
 }
 
 export function sortLockKeys(keys = []) {

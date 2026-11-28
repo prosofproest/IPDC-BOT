@@ -1,14 +1,14 @@
 import { ActionRowBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
 import { createLogger } from '../utils/logger.js';
-import { newId, fmtIST, truncate } from '../utils/misc.js';
+import { newId, slugify, fmtIST, truncate } from '../utils/misc.js';
 import { KEYS } from '../core/structure.js';
 import { makeActor } from '../core/auth.js';
 import { say } from '../core/router.js';
 import { button, embed, row, errEmbed, okEmbed } from '../ui.js';
 import { BRAND } from '../config/constants.js';
 import { provisionPmWorkspace } from '../core/workspace.js';
-import { getValidActiveTeams } from '../core/dynamicRoles.js';
-import { acquireOrderedLocks, isLeaseError } from '../utils/lock.js';
+import { getValidActiveTeams, isProtectedRole } from '../core/dynamicRoles.js';
+import { acquireOrderedLocks, isLeaseError, sortLockKeys } from '../utils/lock.js';
 
 const log = createLogger('requests');
 
@@ -84,6 +84,103 @@ export function register(router, ctx) {
   }
 
   // ---- apply approved requests ----
+  async function resolveVerifiedRoleId(key, lockSet = null) {
+    const adapter = ctx.adapter || ctx.roles?.adapter || ctx.reconciler?.adapter;
+    const reconciler = ctx.reconciler;
+    const roles = ctx.roles;
+
+    let candidateId = null;
+
+    // 1. If roles service has idFor, check it under lock
+    if (typeof roles?.idFor === 'function') {
+      try {
+        candidateId = await roles.idFor(key, { lock: lockSet });
+      } catch (e) {
+        if (!/not available yet/i.test(e.message)) {
+          throw e;
+        }
+        candidateId = null;
+      }
+    }
+
+    // 2. Check candidate against adapter to verify it actually exists in Discord (never accept stale IDs)
+    if (candidateId && adapter?.getRole) {
+      const live = await adapter.getRole(candidateId).catch(() => null);
+      if (!live) candidateId = null;
+    }
+
+    // 3. If missing or stale, attempt targeted reconciliation via ensureRole
+    if (!candidateId && typeof reconciler?.ensureRole === 'function') {
+      candidateId = await reconciler.ensureRole(key, { lock: lockSet });
+      if (candidateId && adapter?.getRole) {
+        const live = await adapter.getRole(candidateId).catch(() => null);
+        if (!live) candidateId = null;
+      }
+    }
+
+    // 4. Fallback to getObjectId only if validated against adapter
+    if (!candidateId && typeof reconciler?.getObjectId === 'function') {
+      const fromReg = await reconciler.getObjectId(key).catch(() => null);
+      if (fromReg) {
+        if (adapter?.getRole) {
+          const live = await adapter.getRole(fromReg).catch(() => null);
+          if (live) candidateId = live.id;
+        } else {
+          candidateId = fromReg;
+        }
+      }
+    }
+
+    return candidateId || null;
+  }
+
+  async function isEligibleActiveTeam(team) {
+    if (!team || typeof team !== 'object') return false;
+    if (team.status === 'removed' || team.status === 'deleting') return false;
+    if (!team.id || !team.name) return false;
+
+    const normName = team.name.trim().toLowerCase();
+    const protectedNames = new Set(['ipdc grid', 'admin', 'ipdc']);
+    if (protectedNames.has(normName) || normName.startsWith('ipdc bot')) {
+      return false;
+    }
+
+    const cfg = ctx.cfg || {};
+    const protectedGrid = cfg.roles?.grid || '1568690888413282396';
+    const protectedAdmin = cfg.roles?.admin || '1568690393824891141';
+    const protectedIpdc = cfg.roles?.ipdc;
+
+    if (team.id === protectedGrid || team.id === protectedAdmin || (protectedIpdc && team.id === protectedIpdc) ||
+        team.id === '1568690888413282396' || team.id === '1568690393824891141') {
+      return false;
+    }
+
+    let roleId = team.roleId;
+    if (!roleId && ctx.reconciler?.getObjectId) {
+      roleId = await ctx.reconciler.getObjectId(KEYS.teamRole(team.id)).catch(() => null);
+    }
+    if (!roleId && ctx.store?.get) {
+      const reg = await ctx.store.get('registry', KEYS.teamRole(team.id)).catch(() => null);
+      roleId = reg?.id;
+    }
+
+    if (roleId) {
+      if (roleId === protectedGrid || roleId === protectedAdmin || (protectedIpdc && roleId === protectedIpdc) ||
+          roleId === '1568690888413282396' || roleId === '1568690393824891141') {
+        return false;
+      }
+      const adapter = ctx.adapter || ctx.roles?.adapter || ctx.reconciler?.adapter;
+      if (adapter?.getRole) {
+        const discordRole = await adapter.getRole(roleId).catch(() => null);
+        if (discordRole && isProtectedRole(discordRole, cfg)) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
   async function applyApproved(req, lockSet = null) {
     const user = req.userId;
     const existing = (await state.getMember(user)) || {};
@@ -103,29 +200,79 @@ export function register(router, ctx) {
       return { add: [r.ipdc, r.team, r.pm], remove: [], reconcileReason: 'member-approved' };
     }
     if (req.type === 'pm_application') {
-      let pm = req.pmId ? await state.getPm(req.pmId) : await state.pmByUser(user);
+      let pm = req.pmId ? await state.getPm(req.pmId) : null;
       if (!pm) {
-        await lockSet?.assertAlive();
-        pm = await state.createPm({ id: req.pmId, name: req.pmName, discordUserId: user }, { lock: lockSet });
+        // Pre-validate PM creation preconditions before performing GitHub link mutation
+        const pms = await state.pms();
+        const slug = slugify(req.pmName);
+        if (pms.some((p) => p.slug === slug)) throw new Error(`A PM named "${req.pmName}" already exists.`);
+        if (pms.some((p) => p.discordUserId === user)) throw new Error('That user is already a PM.');
       }
       if (req.github) {
         await lockSet?.assertAlive();
         await state.linkGithub(user, req.github.username, { lock: lockSet });
       }
+      if (!pm) {
+        await lockSet?.assertAlive();
+        pm = await state.createPm({ id: req.pmId, name: req.pmName, discordUserId: user }, { lock: lockSet });
+        if (!req.pmId) {
+          req.pmId = pm.id;
+          await store.merge('requests', req.id, { pmId: pm.id }, { lock: lockSet });
+        }
+      }
       await lockSet?.assertAlive();
       await state.saveMember(user, { id: user, status: 'approved', role: 'pm', pmId: pm.id, teamId: null, approvedAt: Date.now() }, { lock: lockSet });
       await lockSet?.assertAlive();
-      const r = await ctx.roles.memberRoleKeys({ pmId: pm.id }, { lock: lockSet });
-      await lockSet?.assertAlive();
+
+      // Resolve and verify IPDC system role
+      const ipdcRoleId = await resolveVerifiedRoleId(KEYS.roleIpdc, lockSet);
+      if (!ipdcRoleId) {
+        throw new Error('Could not resolve IPDC role');
+      }
+
+      // Resolve and verify personal PM role
+      const pmRoleId = await resolveVerifiedRoleId(KEYS.pmRole(pm.id), lockSet);
+      if (!pmRoleId) {
+        throw new Error(`Could not resolve personal PM role for ${pm.name}`);
+      }
+
+      // Ensure all eligible active teams have their Discord roles created and registered
+      const allTeams = (await state.teams?.()) || (await store.list?.('teams')) || [];
+      const eligibleTeams = [];
+      const seenTeamIds = new Set();
+      for (const t of allTeams) {
+        if (await isEligibleActiveTeam(t)) {
+          if (!seenTeamIds.has(t.id)) {
+            seenTeamIds.add(t.id);
+            eligibleTeams.push(t);
+          }
+        }
+      }
+
+      for (const t of eligibleTeams) {
+        await lockSet?.assertAlive();
+        const trId = await resolveVerifiedRoleId(KEYS.teamRole(t.id), lockSet);
+        if (!trId) {
+          throw new Error(`Could not resolve active team role for team "${t.name}" (${t.id})`);
+        }
+      }
+
       const validTeams = await getValidActiveTeams(ctx);
+      if (eligibleTeams.length !== validTeams.length) {
+        throw new Error(`Active team role missing or invalid during PM approval (${validTeams.length}/${eligibleTeams.length} valid)`);
+      }
+
       const teamRoleIds = [];
       for (const t of validTeams) {
         await lockSet?.assertAlive();
-        const trId = t.roleId || (await ctx.reconciler?.getObjectId?.(KEYS.teamRole(t.id))) || (await ctx.roles?.idFor?.(KEYS.teamRole(t.id), { lock: lockSet }));
-        if (trId) teamRoleIds.push(trId);
+        const trId = await resolveVerifiedRoleId(KEYS.teamRole(t.id), lockSet);
+        if (!trId) {
+          throw new Error(`Could not resolve active team role for team "${t.name}" (${t.id})`);
+        }
+        teamRoleIds.push(trId);
       }
       await lockSet?.assertAlive();
-      return { add: [r.ipdc, r.pm, ...teamRoleIds], remove: [], reconcileReason: 'pm-approved' };
+      return { add: [ipdcRoleId, pmRoleId, ...teamRoleIds], remove: [], reconcileReason: 'pm-approved' };
     }
     if (req.type === 'team_change') {
       const oldTeam = originalTeam;
@@ -188,39 +335,76 @@ export function register(router, ctx) {
       }
 
       // Establish ordered locks across member and target resources
-      const lockKeys = [`member:${initialReq.userId}`];
-      if (initialReq.type === 'pm_application') {
-        lockKeys.push('reconcile');
-        let pmId = initialReq.pmId;
-        if (!pmId) {
-          const existingPm = await state.pmByUser(initialReq.userId);
-          if (existingPm) {
-            pmId = existingPm.id;
-          } else {
-            pmId = newId();
-          }
-          initialReq.pmId = pmId;
-          await store.merge('requests', initialReq.id, { pmId });
-        }
-        lockKeys.push(`pm:${pmId}`);
-      } else if (initialReq.type === 'join') {
-        if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
-        if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
-      } else if (initialReq.type === 'team_change') {
-        if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
-        if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
-        if (initialReq.newTeamId) lockKeys.push(`team:${initialReq.newTeamId}`);
-      } else if (initialReq.type === 'pm_transfer') {
-        if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
-        if (initialReq.newPmId) lockKeys.push(`pm:${initialReq.newPmId}`);
-        if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
-        if (initialReq.newTeamId) lockKeys.push(`team:${initialReq.newTeamId}`);
-      }
+      const MAX_LOCK_RETRIES = 3;
+      let ghPlan = null;
 
-      const lockOwner = `approval:${i.user.id}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
-      lockSet = await acquireOrderedLocks(store, lockOwner, lockKeys, { ttlMs: 15_000, renewIntervalMs: 5_000 });
-      if (!lockSet) {
-        return say(i, { embeds: [errEmbed('Another approval or role operation is in progress for this member. Please try again shortly.')] });
+      for (let attempt = 1; attempt <= MAX_LOCK_RETRIES; attempt++) {
+        const lockKeys = [`member:${initialReq.userId}`];
+        if (initialReq.type === 'pm_application') {
+          lockKeys.push('reconcile');
+          let pmId = initialReq.pmId;
+          if (!pmId) {
+            pmId = newId();
+            initialReq.pmId = pmId;
+            await store.merge('requests', initialReq.id, { pmId });
+          }
+          const existingPm = await state.pmByUser(initialReq.userId);
+          if (existingPm && existingPm.id !== pmId) {
+            lockKeys.push(`pm:${existingPm.id}`);
+          }
+          lockKeys.push(`pm:${pmId}`);
+        } else if (initialReq.type === 'join') {
+          if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
+          if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
+        } else if (initialReq.type === 'team_change') {
+          if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
+          if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
+          if (initialReq.newTeamId) lockKeys.push(`team:${initialReq.newTeamId}`);
+        } else if (initialReq.type === 'pm_transfer') {
+          if (initialReq.pmId) lockKeys.push(`pm:${initialReq.pmId}`);
+          if (initialReq.newPmId) lockKeys.push(`pm:${initialReq.newPmId}`);
+          if (initialReq.teamId) lockKeys.push(`team:${initialReq.teamId}`);
+          if (initialReq.newTeamId) lockKeys.push(`team:${initialReq.newTeamId}`);
+        }
+
+        ghPlan = null;
+        if ((initialReq.type === 'join' || initialReq.type === 'pm_application') && initialReq.github?.username) {
+          ghPlan = await state.planGithubLocks(initialReq.userId, initialReq.github.username, { override: false });
+          lockKeys.push(...ghPlan.lockKeys);
+        }
+
+        const sortedLockKeys = sortLockKeys(lockKeys);
+        const lockOwner = `approval:${i.user.id}:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`;
+        lockSet = await acquireOrderedLocks(store, lockOwner, sortedLockKeys, { ttlMs: 15_000, renewIntervalMs: 5_000 });
+        if (!lockSet) {
+          if (attempt < MAX_LOCK_RETRIES) {
+            await new Promise((r) => setTimeout(r, 50 * attempt));
+            continue;
+          }
+          return say(i, { embeds: [errEmbed('Another approval or role operation is in progress for this member. Please try again shortly.')] });
+        }
+
+        // Revalidate GitHub ownership plan under lock
+        if (ghPlan) {
+          const postMember = await state.getMember(initialReq.userId);
+          const actualOldKey = postMember?.github?.username
+            ? String(postMember.github.username).toLowerCase().trim()
+            : null;
+          const postOwner = await state.githubOwner(ghPlan.targetKey);
+          const actualPrevOwnerId = (postOwner && postOwner.userId !== initialReq.userId) ? postOwner.userId : null;
+
+          if (actualOldKey !== ghPlan.oldKey || actualPrevOwnerId !== ghPlan.previousOwnerId) {
+            await lockSet.release();
+            lockSet = null;
+            if (attempt < MAX_LOCK_RETRIES) {
+              await new Promise((r) => setTimeout(r, 25 * attempt));
+              continue;
+            }
+            return say(i, { embeds: [errEmbed('GitHub account status changed during approval. Please try again.')] });
+          }
+        }
+
+        break;
       }
 
       const req = await store.get('requests', id);
@@ -229,6 +413,9 @@ export function register(router, ctx) {
       }
       if (req.userId !== initialReq.userId) {
         return say(i, { embeds: [errEmbed('Request applicant mismatch. Approval aborted.')] });
+      }
+      if (req.github?.username !== initialReq.github?.username) {
+        return say(i, { embeds: [errEmbed('Request GitHub handle mismatch. Approval aborted.')] });
       }
 
       const pm = req.pmId ? await state.getPm(req.pmId) : null;
@@ -311,7 +498,14 @@ export function register(router, ctx) {
         const pmEntity = (await state.getPm(req.pmId)) || (await state.pmByUser(req.userId));
         if (pmEntity) {
           await lockSet.assertAlive();
-          await provisionPmWorkspace(ctx, pmEntity.id, { welcome: true, auditActorId: i.user.id, lockSet });
+          const expectedRoles = (plan.add || []).filter(Boolean);
+          const allRolesApplied = rolesOk && expectedRoles.length > 0 && expectedRoles.every((r) => add.includes(r));
+          await provisionPmWorkspace(ctx, pmEntity.id, {
+            welcome: true,
+            auditActorId: i.user.id,
+            lockSet,
+            syncRoles: !allRolesApplied,
+          });
         }
       }
 

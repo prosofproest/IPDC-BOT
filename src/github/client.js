@@ -40,7 +40,7 @@ export class GitHubClient {
         const retryAfter = Number(e.response?.headers?.['retry-after']);
         const limited = (e.status === 403 || e.status === 429) && (retryAfter || /rate limit/i.test(e.message));
         if (limited && i < attempts - 1) { await sleep(Math.min(30_000, (retryAfter || 2 ** i * 2) * 1000)); continue; }
-        const transient = !e.status || e.status >= 500 || e.code === 'ETIMEDOUT' || e.name === 'AbortError';
+        const transient = e.code !== 'ERR_OSSL_UNSUPPORTED' && (!e.status || e.status >= 500 || e.code === 'ETIMEDOUT' || e.name === 'AbortError');
         if (transient && i < attempts - 1) { await sleep(500 * 2 ** i); continue; }
         break;
       }

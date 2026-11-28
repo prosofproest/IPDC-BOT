@@ -162,7 +162,7 @@ export async function provisionPmWorkspace(ctx, pmId, options = {}) {
   });
 }
 
-async function _provisionPmWorkspaceInternal(ctx, pmId, { welcome = true, auditActorId = null, syncGlobal, lockSet } = {}) {
+async function _provisionPmWorkspaceInternal(ctx, pmId, { welcome = true, auditActorId = null, syncGlobal, lockSet, syncRoles = true } = {}) {
   const { state, store, reconciler, roles, client, cfg, audit } = ctx;
   await lockSet?.assertAlive();
   const reconcileLease = lockSet?.leases?.find((l) => l.name === 'reconcile') || null;
@@ -171,15 +171,7 @@ async function _provisionPmWorkspaceInternal(ctx, pmId, { welcome = true, auditA
 
   log.info(`provisioning PM workspace for ${pm.name} (${pm.id})`);
 
-  // 1. Ensure personal PM role
-  let pmRoleId = await reconciler.getObjectId(KEYS.pmRole(pm.id));
-  if (!pmRoleId) {
-    await lockSet?.assertAlive();
-    await reconciler.run(`ensure-pm-role:${pm.id}`, { lease: reconcileLease });
-    pmRoleId = await reconciler.getObjectId(KEYS.pmRole(pm.id));
-  }
-
-  // 2. Resolve assigned teams and team roles
+  // 1. Resolve assigned teams
   const allStoredTeams = (store ? await store.list('teams') : await state.teams()) || [];
   const allTeams = allStoredTeams;
   const activeTeams = allTeams.filter((t) => t.status !== 'removed');
@@ -205,25 +197,22 @@ async function _provisionPmWorkspaceInternal(ctx, pmId, { welcome = true, auditA
     assignedTeams = allTeams.filter((t) => assignedTeamIds.includes(t.id));
   }
 
-  const teamRoleIds = {};
-  for (const t of assignedTeams) {
-    let trId = await reconciler.getObjectId(KEYS.teamRole(t.id));
-    if (!trId) {
-      await lockSet?.assertAlive();
-      await reconciler.run(`ensure-team-role:${t.id}`, { lease: reconcileLease });
-      trId = await reconciler.getObjectId(KEYS.teamRole(t.id));
-    }
-    if (trId) teamRoleIds[t.id] = trId;
-  }
-
-  // 3. Reconcile Discord structure so all categories and channels exist
+  // 2. Reconcile Discord structure so all roles, categories, and channels exist
   await lockSet?.assertAlive();
   await reconciler.run(`pm-workspace:${pm.id}`, { lease: reconcileLease });
+
+  // 3. Resolve personal PM role and assigned team roles from registry
+  const pmRoleId = await reconciler.getObjectId(KEYS.pmRole(pm.id));
+  const teamRoleIds = {};
+  for (const t of assignedTeams) {
+    const trId = await reconciler.getObjectId(KEYS.teamRole(t.id));
+    if (trId) teamRoleIds[t.id] = trId;
+  }
 
   // 4. Synchronize PM member roles in Discord
   const rolesAdded = [];
   const rolesRemoved = [];
-  if (pm.discordUserId && roles) {
+  if (syncRoles && pm.discordUserId && roles) {
     const ipdcRoleId = await reconciler.getObjectId(KEYS.roleIpdc);
     const toAdd = [ipdcRoleId, pmRoleId, ...Object.values(teamRoleIds)].filter(Boolean);
 

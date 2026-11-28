@@ -657,8 +657,8 @@ test('Step 1 Safety: Lease loss during GitHub linking prevents subsequent member
 
   let memberApprovedSaveCalled = false;
   const origLink = s.state.linkGithub.bind(s.state);
-  s.state.linkGithub = async (uid, gh) => {
-    await origLink(uid, gh);
+  s.state.linkGithub = async (uid, gh, ...args) => {
+    await origLink(uid, gh, ...args);
     // Deliberately steal the lock after GitHub link, before member status approval save
     s.store.locks.set(`member:${uid}`, { owner: 'intruder', expiresAt: Date.now() + 60_000 });
   };
@@ -902,8 +902,8 @@ test('Step 1AC: Approval aborts on lease loss without emitting success audit log
 
   // Steal the lock during applyApproved right after linkGithub
   const origLink = s.state.linkGithub.bind(s.state);
-  s.state.linkGithub = async (uid, gh) => {
-    await origLink(uid, gh);
+  s.state.linkGithub = async (uid, gh, ...args) => {
+    await origLink(uid, gh, ...args);
     s.store.locks.set(`member:${uid}`, { owner: 'intruder', expiresAt: Date.now() + 60_000 });
   };
 

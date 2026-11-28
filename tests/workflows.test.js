@@ -130,3 +130,108 @@ test('rejection opens a modal for authorized users only and records the audit tr
   const actions = (await s.audit.recent(50)).map((e) => e.action);
   assert.ok(actions.includes('request.created.join') && actions.includes('request.rejected.join') && actions.includes('authz.denied'));
 });
+
+test('PM role resolution returns null: approval must not finalize', async () => {
+  const s = await setup();
+  const req = await s.ctx.requests.createRequest({ type: 'pm_application', userId: 'pm_null_role', pmName: 'Fail PM' });
+  // Mock reconciler.ensureRole to return null
+  s.reconciler.ensureRole = async () => null;
+  const i = await run(s, 'button', s.inter('adm', [ADMIN], `req:approve:${req.id}`));
+  assert.match(text(i), /Could not apply this request/);
+  const r = await s.store.get('requests', req.id);
+  assert.equal(r.status, 'pending', 'request must remain pending');
+  assert.equal(s.applied.length, 0, 'no roles applied');
+});
+
+test('Stale/deleted PM role registry ID: stale ID must not be applied', async () => {
+  const s = await setup();
+  const pmId = 'pm_stale_entity_id';
+  const req = await s.ctx.requests.createRequest({ type: 'pm_application', pmId, userId: 'pm_stale', pmName: 'Stale PM' });
+  // Pre-seed a stale registry ID for this PM's role that does not exist in adapter
+  await s.store.set('registry', KEYS.pmRole(pmId), { key: KEYS.pmRole(pmId), type: 'role', id: 'dead_stale_role_id' });
+  assert.equal(await s.adapter.getRole('dead_stale_role_id'), null);
+
+  await run(s, 'button', s.inter('adm', [ADMIN], `req:approve:${req.id}`));
+  const a = s.applied.find((x) => x.u === 'pm_stale');
+  assert.ok(a, 'roles applied');
+  assert.equal(a.add.includes('dead_stale_role_id'), false, 'stale ID was not applied');
+  const freshRoleId = await s.reconciler.getObjectId(KEYS.pmRole(pmId));
+  assert.ok(freshRoleId && freshRoleId !== 'dead_stale_role_id', 'fresh role ID created in registry');
+  assert.ok(a.add.includes(freshRoleId), 'freshly verified role ID was applied');
+});
+
+test('Active team role missing during initial resolution: approval must not silently omit it', async () => {
+  const s = await setup();
+  // Create an active team whose role cannot be resolved
+  const tBad = await s.state.createTeam({ name: 'Unresolvable Team' });
+  const req = await s.ctx.requests.createRequest({ type: 'pm_application', userId: 'pm_missing_team', pmName: 'Team Test PM' });
+  // Override ensureRole to return null specifically for tBad's team role
+  const origEnsure = s.reconciler.ensureRole.bind(s.reconciler);
+  s.reconciler.ensureRole = async (key, opts) => {
+    if (key === KEYS.teamRole(tBad.id)) return null;
+    return origEnsure(key, opts);
+  };
+  const i = await run(s, 'button', s.inter('adm', [ADMIN], `req:approve:${req.id}`));
+  assert.match(text(i), /Could not apply this request/);
+  const r = await s.store.get('requests', req.id);
+  assert.equal(r.status, 'pending', 'request remains pending when active team role cannot be resolved');
+  assert.equal(s.applied.length, 0, 'no roles applied');
+});
+
+test('Successful PM approval: all required roles are applied and workspace does not duplicate the role mutation', async () => {
+  const s = await setup();
+  const req = await s.ctx.requests.createRequest({ type: 'pm_application', userId: 'pm_clean', pmName: 'Clean PM' });
+  s.applied.length = 0;
+  await run(s, 'button', s.inter('adm', [ADMIN], `req:approve:${req.id}`));
+  const pm = await s.state.pmByUser('pm_clean');
+  const pmRoleId = await s.reconciler.getObjectId(KEYS.pmRole(pm.id));
+  const t1RoleId = await s.reconciler.getObjectId(KEYS.teamRole(s.t1.id));
+  const t2RoleId = await s.reconciler.getObjectId(KEYS.teamRole(s.t2.id));
+  const ipdcRoleId = await s.reconciler.getObjectId(KEYS.roleIpdc);
+
+  const pmApplies = s.applied.filter((x) => x.u === 'pm_clean');
+  assert.equal(pmApplies.length, 1, 'exactly 1 roles.apply call during approval (no workspace duplication)');
+  assert.ok(pmApplies[0].add.includes(pmRoleId), 'includes PM personal role');
+  assert.ok(pmApplies[0].add.includes(t1RoleId), 'includes team 1 role');
+  assert.ok(pmApplies[0].add.includes(t2RoleId), 'includes team 2 role');
+  assert.ok(pmApplies[0].add.includes(ipdcRoleId), 'includes IPDC role');
+});
+
+test('Protected records alongside valid active teams: protected records excluded and PM approval succeeds', async () => {
+  const s = await setup();
+  // Add protected records and inactive teams alongside valid active teams s.t1 and s.t2
+  await s.state.createTeam({ name: 'IPDC GRID' });
+  await s.state.createTeam({ name: 'admin' });
+  await s.store.set('teams', GRID, { id: GRID, name: 'Grid Team', status: 'active' });
+  await s.state.createTeam({ name: 'Removed Team', status: 'removed' });
+  await s.store.set('teams', 'team_deleting', { id: 'team_deleting', name: 'Deleting Team', status: 'deleting' });
+
+  // A team whose registered role is a protected system role (ADMIN)
+  const adminRoleTeam = await s.state.createTeam({ name: 'Admin Role Team' });
+  await s.store.set('registry', KEYS.teamRole(adminRoleTeam.id), { key: KEYS.teamRole(adminRoleTeam.id), type: 'role', id: ADMIN });
+
+  const req = await s.ctx.requests.createRequest({ type: 'pm_application', userId: 'pm_with_protected', pmName: 'Protected Test PM' });
+  s.applied.length = 0;
+
+  await run(s, 'button', s.inter('adm', [ADMIN], `req:approve:${req.id}`));
+
+  const r = await s.store.get('requests', req.id);
+  assert.equal(r.status, 'approved', 'request must be approved successfully');
+
+  const pm = await s.state.pmByUser('pm_with_protected');
+  const pmRoleId = await s.reconciler.getObjectId(KEYS.pmRole(pm.id));
+  const t1RoleId = await s.reconciler.getObjectId(KEYS.teamRole(s.t1.id));
+  const t2RoleId = await s.reconciler.getObjectId(KEYS.teamRole(s.t2.id));
+  const ipdcRoleId = await s.reconciler.getObjectId(KEYS.roleIpdc);
+
+  const pmApplies = s.applied.filter((x) => x.u === 'pm_with_protected');
+  assert.equal(pmApplies.length, 1, 'exactly 1 roles.apply call');
+  assert.ok(pmApplies[0].add.includes(pmRoleId), 'includes PM personal role');
+  assert.ok(pmApplies[0].add.includes(t1RoleId), 'includes team 1 role');
+  assert.ok(pmApplies[0].add.includes(t2RoleId), 'includes team 2 role');
+  assert.ok(pmApplies[0].add.includes(ipdcRoleId), 'includes IPDC role');
+
+  // Verify protected roles are never included
+  assert.equal(pmApplies[0].add.includes(ADMIN), false, 'never includes ADMIN role');
+  assert.equal(pmApplies[0].add.includes(GRID), false, 'never includes GRID role');
+});
