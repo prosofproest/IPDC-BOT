@@ -81,6 +81,11 @@ async function main() {
   registerRequests(router, ctx); registerOnboarding(router, ctx); registerAdmin(router, ctx);
   registerPm(router, ctx); registerSupport(router, ctx); registerGithub(router, ctx);
 
+  queue.register('pm.provision', async ({ pmId }) => {
+    const { provisionPmWorkspace } = await import('./core/workspace.js');
+    await provisionPmWorkspace(ctx, pmId, { welcome: false });
+  });
+
   queue.onFail = (job, e) => audit.log({ action: 'queue.job_failed', level: 'error', details: { type: job.type, error: e.message } });
   audit.setSink(async (entry) => {
     const ch = await ctx.messages.channelFor('ch:admin-audit-logs'); if (!ch) return;

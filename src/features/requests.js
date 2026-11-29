@@ -272,7 +272,7 @@ export function register(router, ctx) {
         teamRoleIds.push(trId);
       }
       await lockSet?.assertAlive();
-      return { add: [ipdcRoleId, pmRoleId, ...teamRoleIds], remove: [], reconcileReason: 'pm-approved' };
+      return { add: [ipdcRoleId, pmRoleId, ...teamRoleIds], remove: [], reconcileReason: null };
     }
     if (req.type === 'team_change') {
       const oldTeam = originalTeam;

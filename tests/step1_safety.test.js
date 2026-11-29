@@ -1073,10 +1073,14 @@ test('Step 1AE: Approval failure leaves request in pending status for safe retry
     notes: 'Testing retry safety',
   });
 
-  let reconcileCount = 0;
+  let pmApprovedCount = 0;
+  let memberApprovedCount = 0;
+  let workspaceReconcileCount = 0;
   const origRecRun = s.reconciler.run.bind(s.reconciler);
   s.reconciler.run = async (reason, opts) => {
-    if (reason === 'pm-approved') reconcileCount++;
+    if (reason === 'pm-approved') pmApprovedCount++;
+    if (reason === 'member-approved') memberApprovedCount++;
+    if (typeof reason === 'string' && reason.startsWith('pm-workspace:')) workspaceReconcileCount++;
     return origRecRun(reason, opts);
   };
 
@@ -1103,7 +1107,7 @@ test('Step 1AE: Approval failure leaves request in pending status for safe retry
   assert.equal(reqAfterFail.status, 'pending', 'request must remain pending on failure');
 
   // Post-approval reconcile must NOT have run
-  assert.equal(reconcileCount, 0, 'post-approval reconcile must not run when approval fails');
+  assert.equal(pmApprovedCount, 0, 'post-approval reconcile must not run when approval fails');
 
   // Second attempt: retry the approval
   const i2 = makeMockInteraction(ADMIN, [ADMIN], `req:approve:${req.id}`);
@@ -1115,7 +1119,25 @@ test('Step 1AE: Approval failure leaves request in pending status for safe retry
   // Request is now approved
   const reqAfterRetry = await s.store.get('requests', req.id);
   assert.equal(reqAfterRetry.status, 'approved', 'request must be approved after retry');
-  assert.equal(reconcileCount, 1, 'post-approval reconcile runs after successful approval');
+  assert.equal(pmApprovedCount, 0, 'PM approval must not trigger redundant pm-approved post-approval reconciliation');
+  assert.ok(workspaceReconcileCount >= 1, 'PM workspace provisioning completed via its own workspace reconciliation');
+
+  // Verify PM entity was created and workspace provisioned
+  const createdPm = await s.state.pmByUser('retry_candidate');
+  assert.ok(createdPm, 'PM entity created');
+  assert.equal(createdPm.provisioningStatus, 'complete', 'PM workspace provisioning completed');
+
+  // Verify join approval still triggers member-approved post-approval reconciliation
+  const joinReq = await s.ctx.requests.createRequest({
+    type: 'join',
+    userId: 'join_candidate',
+    pmId: s.pmA.id,
+    teamId: s.t1.id,
+  });
+  const iJoin = makeMockInteraction('pmA', [], `req:approve:${joinReq.id}`);
+  await s.run('button', iJoin);
+  assert.match(getPayloadText(iJoin), /Approved/);
+  assert.equal(memberApprovedCount, 1, 'join approval must still trigger member-approved reconciliation');
 });
 
 test('Step 1AG: Missing Discord role during team-change approval repairs role without acquiring reconcile lock', async () => {

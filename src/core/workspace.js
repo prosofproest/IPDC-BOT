@@ -290,44 +290,70 @@ async function _provisionPmWorkspaceInternal(ctx, pmId, { welcome = true, auditA
     channelIds.resources[t.id] = await reconciler.getObjectId(KEYS.resourceForum(t.id));
   }
 
-  // 6. Populate structured introduction messages via messages.ensure (idempotent, edited in place)
+  // 6. Populate structured introduction messages via messages.ensure in parallel (idempotent, edited in place)
   if (ctx.messages?.ensure) {
-    // #<slug>-control: Interactive PM Control Panel
     await lockSet?.assertAlive();
-    await ctx.messages.ensure(`pm:${pm.id}:panel`, KEYS.pmControl(pm.id), pmPanelPayload(pm));
+
+    const messageOps = [
+      {
+        name: 'control-panel',
+        fn: () => ctx.messages.ensure(`pm:${pm.id}:panel`, KEYS.pmControl(pm.id), pmPanelPayload(pm)),
+      },
+      {
+        name: 'updates-intro',
+        fn: () => ctx.messages.ensure(`pm:${pm.id}:intro:updates`, KEYS.pmUpdates(pm.id), pmUpdatesIntroPayload(pm)),
+      },
+      {
+        name: 'activity-dashboard',
+        fn: () => ctx.messages.ensure(`pm:${pm.id}:dash`, KEYS.pmActivity(pm.id), pmGithubActivityIntroPayload(pm, cfg?.github)),
+      },
+      ...assignedTeams.map((t) => ({
+        name: `team-intro:${t.name}`,
+        fn: () => ctx.messages.ensure(`pm:${pm.id}:team:${t.id}:intro`, KEYS.pmTeamText(pm.id, t.id), pmTeamTextIntroPayload(pm, t)),
+      })),
+    ];
 
     // Clean up legacy intro:control bot message if it was previously registered
     if (ctx.store) {
-      try {
-        const oldReg = await ctx.store.get('registry', `msg:pm:${pm.id}:intro:control`);
-        if (oldReg?.messageId && oldReg?.channelId) {
-          const ch = await ctx.client?.channels?.fetch(oldReg.channelId).catch(() => null);
-          if (ch?.messages?.fetch) {
-            const oldMsg = await ch.messages.fetch(oldReg.messageId).catch(() => null);
-            if (oldMsg && oldMsg.author?.id === ctx.client?.user?.id) {
-              await oldMsg.delete().catch(() => {});
+      messageOps.push({
+        name: 'legacy-control-cleanup',
+        fn: async () => {
+          try {
+            const oldReg = await ctx.store.get('registry', `msg:pm:${pm.id}:intro:control`);
+            if (oldReg?.messageId && oldReg?.channelId) {
+              const ch = await ctx.client?.channels?.fetch(oldReg.channelId).catch(() => null);
+              if (ch?.messages?.fetch) {
+                const oldMsg = await ch.messages.fetch(oldReg.messageId).catch(() => null);
+                if (oldMsg && oldMsg.author?.id === ctx.client?.user?.id) {
+                  await oldMsg.delete().catch(() => {});
+                }
+              }
+              await lockSet?.assertAlive();
+              await ctx.store.delete('registry', `msg:pm:${pm.id}:intro:control`).catch(() => {});
             }
+          } catch (e) {
+            log.warn(`legacy control intro cleanup ignored: ${e.message}`);
           }
-          await lockSet?.assertAlive();
-          await ctx.store.delete('registry', `msg:pm:${pm.id}:intro:control`).catch(() => {});
-        }
-      } catch (e) {
-        log.warn(`legacy control intro cleanup ignored: ${e.message}`);
-      }
+        },
+      });
     }
 
-    // #<slug>-updates: Announcements
-    await lockSet?.assertAlive();
-    await ctx.messages.ensure(`pm:${pm.id}:intro:updates`, KEYS.pmUpdates(pm.id), pmUpdatesIntroPayload(pm));
+    const results = await Promise.allSettled(messageOps.map((op) => op.fn()));
 
-    // #github-activity: Daily status & summaries
     await lockSet?.assertAlive();
-    await ctx.messages.ensure(`pm:${pm.id}:dash`, KEYS.pmActivity(pm.id), pmGithubActivityIntroPayload(pm, cfg?.github));
 
-    // Mapped team text channels under PM category
-    for (const t of assignedTeams) {
-      await lockSet?.assertAlive();
-      await ctx.messages.ensure(`pm:${pm.id}:team:${t.id}:intro`, KEYS.pmTeamText(pm.id, t.id), pmTeamTextIntroPayload(pm, t));
+    const failures = [];
+    results.forEach((res, idx) => {
+      if (res.status === 'rejected') {
+        const opName = messageOps[idx].name;
+        failures.push({ name: opName, reason: res.reason?.message || String(res.reason) });
+        log.error(`failed to create/update message for ${opName}: ${res.reason?.message}`, res.reason);
+      }
+    });
+
+    if (failures.length > 0) {
+      const summary = failures.map((f) => `${f.name} (${f.reason})`).join(', ');
+      throw new Error(`Failed to ensure required workspace messages for PM "${pm.name}": ${summary}`);
     }
   }
 

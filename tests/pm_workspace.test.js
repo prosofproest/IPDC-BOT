@@ -523,3 +523,129 @@ test('Optimization: failed initial role application still triggers workspace ret
   const syncJob = jobs.find((j) => j.payload?.userId === 'user_simran');
   assert.ok(syncJob, 'Queue job enqueued for user_simran');
 });
+
+test('Step 3: Independent workspace introduction messages execute in parallel', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state } = ctx;
+
+  const pm = await state.createPm({ name: 'Rohan Mehra', discordUserId: 'user_rohan' });
+
+  let activeMessageEnsures = 0;
+  let maxConcurrentMessageEnsures = 0;
+  const originalEnsure = ctx.messages.ensure;
+
+  ctx.messages.ensure = async (key, channelKey, payload) => {
+    activeMessageEnsures++;
+    if (activeMessageEnsures > maxConcurrentMessageEnsures) {
+      maxConcurrentMessageEnsures = activeMessageEnsures;
+    }
+    // Artificial small delay to prove concurrent execution overlap
+    await new Promise((r) => setTimeout(r, 20));
+    try {
+      return await originalEnsure(key, channelKey, payload);
+    } finally {
+      activeMessageEnsures--;
+    }
+  };
+
+  const res = await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(res.ok, true);
+
+  // With control panel, updates, activity dashboard, and 3 assigned teams, multiple messages run concurrently
+  assert.ok(maxConcurrentMessageEnsures > 1, `Messages executed concurrently (max concurrent: ${maxConcurrentMessageEnsures})`);
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.provisioningStatus, 'complete');
+});
+
+test('Step 3: Failure in one message does not prevent others from settling, and blocks completion', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state } = ctx;
+
+  const pm = await state.createPm({ name: 'Neha Gupta', discordUserId: 'user_neha' });
+
+  const originalEnsure = ctx.messages.ensure;
+  const settledOps = [];
+
+  ctx.messages.ensure = async (key, channelKey, payload) => {
+    // Introduce delay so operations overlap
+    await new Promise((r) => setTimeout(r, 10));
+    settledOps.push(key);
+    if (key.includes(':intro:updates')) {
+      throw new Error('Discord 50035: Invalid Form Body on updates channel');
+    }
+    return originalEnsure(key, channelKey, payload);
+  };
+
+  await assert.rejects(
+    async () => {
+      await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+    },
+    /Failed to ensure required workspace messages for PM "Neha Gupta": updates-intro \(Discord 50035: Invalid Form Body on updates channel\)/
+  );
+
+  // Confirm that other started operations still settled (Promise.allSettled)
+  assert.ok(settledOps.some((k) => k.includes(':panel')), 'control panel operation settled');
+  assert.ok(settledOps.some((k) => k.includes(':dash')), 'activity dashboard operation settled');
+
+  // Verify provisioningStatus was NOT marked complete
+  const pmDoc = await state.getPm(pm.id);
+  assert.notEqual(pmDoc.provisioningStatus, 'complete', 'provisioningStatus must not be complete after failure');
+});
+
+test('Step 3: Successful retry after message failure repairs missing messages without creating duplicates', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state } = ctx;
+
+  const pm = await state.createPm({ name: 'Aditya Roy', discordUserId: 'user_aditya' });
+
+  let shouldFail = true;
+  const originalEnsure = ctx.messages.ensure;
+
+  ctx.messages.ensure = async (key, channelKey, payload) => {
+    if (shouldFail && key.includes(':dash')) {
+      throw new Error('Transient rate limit on dash');
+    }
+    return originalEnsure(key, channelKey, payload);
+  };
+
+  // First run fails on dash
+  await assert.rejects(async () => {
+    await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  });
+
+  const pmAfterFail = await state.getPm(pm.id);
+  assert.notEqual(pmAfterFail.provisioningStatus, 'complete');
+
+  // Second run succeeds (retry)
+  shouldFail = false;
+  const res = await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(res.ok, true);
+
+  const pmAfterSuccess = await state.getPm(pm.id);
+  assert.equal(pmAfterSuccess.provisioningStatus, 'complete');
+});
+
+test('Step 3: Lock lease remains held until all parallel operations settle', async () => {
+  const ctx = await setupWorkspaceEnv();
+  const { state, store } = ctx;
+
+  const pm = await state.createPm({ name: 'Pooja Bhat', discordUserId: 'user_pooja' });
+
+  let lockWasHeldDuringParallelMessages = true;
+  const originalEnsure = ctx.messages.ensure;
+
+  ctx.messages.ensure = async (key, channelKey, payload) => {
+    await new Promise((r) => setTimeout(r, 15));
+    // Verify lock is still held in store
+    const check = await store.checkLock(`pm:${pm.id}`, '__probe__');
+    if (!check?.currentOwner?.startsWith('provision-pm:')) {
+      lockWasHeldDuringParallelMessages = false;
+    }
+    return originalEnsure(key, channelKey, payload);
+  };
+
+  const res = await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(res.ok, true);
+  assert.equal(lockWasHeldDuringParallelMessages, true, 'Lock was held throughout parallel message operations');
+});

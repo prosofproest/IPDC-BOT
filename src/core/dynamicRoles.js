@@ -236,11 +236,100 @@ export async function handleRoleCreate(ctx, role) {
         name: role.name,
         updatedAt: Date.now(),
       });
-      await provisionPmWorkspace(ctx, pm.id, { welcome: false });
-      if (audit) {
-        await audit.log({ action: 'pm.role_created', targetId: role.id, details: { pmId: pm.id, name: pm.name } });
+
+      // Attempt workspace provisioning with approval-awareness and lock retry
+      let provisioned = false;
+      let activeApproval = false;
+
+      // 1. Check if the PM's provisioning lock is currently held by an active approval workflow
+      if (store?.checkLock) {
+        try {
+          const probe = await store.checkLock(`pm:${pm.id}`, '__probe__');
+          if (probe?.currentOwner?.startsWith('approval:')) {
+            const verify = await store.checkLock(`pm:${pm.id}`, probe.currentOwner);
+            if (verify?.valid) {
+              activeApproval = true;
+              log.info(`PM "${pm.name}" (${pm.id}) workspace provisioning is actively managed by approval (${probe.currentOwner}); suppressing duplicate roleCreate provisioning and enqueuing recovery job`);
+            }
+          }
+        } catch (chkErr) {
+          log.warn(`failed to probe lock for PM ${pm.id}: ${chkErr.message}`);
+        }
       }
-      return { handled: true, type: 'pm', pm };
+
+      if (activeApproval) {
+        // Enqueue durable recovery job in case approval fails before completing workspace provisioning
+        if (queue?.enqueue) {
+          try {
+            await queue.enqueue('pm.provision', { pmId: pm.id }, { dedupeKey: `pm_prov_${pm.id}` });
+            log.info(`enqueued durable recovery job for approval-managed PM "${pm.name}" (${pm.id})`);
+          } catch (qErr) {
+            log.error(`failed to enqueue recovery job for PM "${pm.name}" (${pm.id}): ${qErr.message}`);
+            throw qErr;
+          }
+        }
+      } else {
+        // Attempt provisioning with retry loop for transient/unrelated lock contention (e.g. manual admin creation)
+        const MAX_PROVISION_ATTEMPTS = 5;
+        for (let attempt = 1; attempt <= MAX_PROVISION_ATTEMPTS; attempt++) {
+          try {
+            await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+            provisioned = true;
+            break;
+          } catch (err) {
+            // Check if approval acquired the lock during the attempt
+            if (store?.checkLock) {
+              try {
+                const probe = await store.checkLock(`pm:${pm.id}`, '__probe__');
+                if (probe?.currentOwner?.startsWith('approval:')) {
+                  const verify = await store.checkLock(`pm:${pm.id}`, probe.currentOwner);
+                  if (verify?.valid) {
+                    activeApproval = true;
+                    log.info(`PM "${pm.name}" (${pm.id}) workspace provisioning handed over to approval (${probe.currentOwner}); enqueuing recovery job`);
+                    if (queue?.enqueue) {
+                      try {
+                        await queue.enqueue('pm.provision', { pmId: pm.id }, { dedupeKey: `pm_prov_${pm.id}` });
+                      } catch (qErr) {
+                        log.error(`failed to enqueue recovery job for PM "${pm.name}" (${pm.id}): ${qErr.message}`);
+                        throw qErr;
+                      }
+                    }
+                    break;
+                  }
+                }
+              } catch (chkErr) {
+                if (chkErr?.message?.includes('enqueue') || activeApproval) throw chkErr;
+              }
+            }
+
+            if (attempt < MAX_PROVISION_ATTEMPTS) {
+              await new Promise((r) => setTimeout(r, 100 * attempt));
+            } else {
+              // Lock contention persisted: preserve provisioning through durable queue retry
+              log.warn(`transient lock contention for manually created PM "${pm.name}" (${pm.id}); enqueuing durable provisioning retry: ${err.message}`);
+              if (queue?.enqueue) {
+                try {
+                  await queue.enqueue('pm.provision', { pmId: pm.id }, { dedupeKey: `pm_prov_${pm.id}` });
+                } catch (qErr) {
+                  log.error(`failed to enqueue retry job for manually created PM "${pm.name}" (${pm.id}): ${qErr.message}`);
+                  throw qErr;
+                }
+              } else {
+                throw err;
+              }
+            }
+          }
+        }
+      }
+
+      if (audit) {
+        await audit.log({
+          action: 'pm.role_created',
+          targetId: role.id,
+          details: { pmId: pm.id, name: pm.name, activeApproval, provisioned },
+        });
+      }
+      return { handled: true, type: 'pm', pm, activeApproval, provisioned };
     }
 
     // 2. It is a Team Role (e.g. "AI/ML", "Mobile App", "DevOps")

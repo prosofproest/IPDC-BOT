@@ -34,6 +34,9 @@ async function setupDynamicEnv() {
   queue.register('roles.apply', async (p) => {
     await roles.apply(p.userId, { add: p.add, remove: p.remove });
   });
+  queue.register('pm.provision', async ({ pmId }) => {
+    await provisionPmWorkspace(env, pmId, { welcome: false });
+  });
 
   const messagesSaved = new Map();
   const threadsCreated = [];
@@ -672,4 +675,251 @@ test('Reliability & Retry: enqueues retry when Discord role assignment fails for
 
   const recoveredApply = ctx.appliedRoles.find((a) => a.userId === 'user_failing' && a.add.includes(discordRole.id));
   assert.ok(recoveredApply, 'role applied to failing PM after queue retry');
+});
+
+test('Step 2: PM role creation during active approval suppresses duplicate provisioning without error', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store } = ctx;
+
+  // Simulate an applicant who is being approved as a PM
+  const pm = await state.createPm({ name: 'Ritesh Kumar', discordUserId: 'user_ritesh' });
+
+  // Simulate the approval workflow actively holding the PM's distributed lock
+  const approvalLockOwner = `approval:admin1:${Date.now()}:abc12`;
+  const okLock = await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+  assert.equal(okLock, true, 'approval lock acquired');
+
+  // Discord creates the PM role and emits roleCreate
+  const discordRole = await adapter.createRole({ name: 'PM - Ritesh Kumar' });
+  const res = await handleRoleCreate(ctx, discordRole);
+
+  assert.equal(res.handled, true, 'event handled successfully');
+  assert.equal(res.type, 'pm');
+  assert.equal(res.activeApproval, true, 'recognized active approval ownership');
+  assert.equal(res.provisioned, false, 'did not launch redundant provisioning');
+
+  // Confirm role was mapped in registry
+  const regRole = await store.get('registry', KEYS.pmRole(pm.id));
+  assert.equal(regRole.id, discordRole.id, 'role mapped in registry');
+
+  // Release approval lock
+  await store.unlock(`pm:${pm.id}`, approvalLockOwner);
+});
+
+test('Step 2: Manually created PM role without lock contention provisions immediately', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store, reconciler } = ctx;
+
+  // Admin manually creates a PM role in Discord outside approval flow
+  const discordRole = await adapter.createRole({ name: 'PM - Meera Nair' });
+  const res = await handleRoleCreate(ctx, discordRole);
+
+  assert.equal(res.handled, true);
+  assert.equal(res.type, 'pm');
+  assert.equal(res.activeApproval, false, 'not owned by approval');
+  assert.equal(res.provisioned, true, 'provisioned immediately');
+
+  // Verify PM document was created and workspace provisioned
+  const pm = (await state.pms()).find((p) => p.name === 'Meera Nair');
+  assert.ok(pm, 'PM entity created');
+  assert.equal(pm.roleId, discordRole.id);
+  assert.equal(pm.provisioningStatus, 'complete');
+
+  const catId = await reconciler.getObjectId(KEYS.pmCategory(pm.id));
+  assert.ok(catId, 'PM category created');
+});
+
+test('Step 2: Manually created PM role encountering unrelated lock contention is preserved via queue retry', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store, queue } = ctx;
+
+  // Pre-create PM or let roleCreate create it
+  const discordRole = await adapter.createRole({ name: 'PM - Suresh Raina' });
+  const slug = 'suresh-raina';
+
+  // Simulate an unrelated maintenance or background lock holding 'reconcile'
+  const maintLockOwner = `maintenance:worker:${Date.now()}`;
+  const okMaint = await store.tryLock('reconcile', maintLockOwner, 60_000);
+  assert.equal(okMaint, true);
+
+  // handleRoleCreate fires; will encounter lock contention on 'reconcile' (not approval)
+  const res = await handleRoleCreate(ctx, discordRole);
+
+  assert.equal(res.handled, true);
+  assert.equal(res.activeApproval, false, 'unrelated lock contention is not flagged as approval');
+  assert.equal(res.provisioned, false, 'provisioning deferred due to lock contention');
+
+  // Verify provisioning was enqueued in RetryQueue instead of dropped
+  const pm = (await state.pms()).find((p) => p.name === 'Suresh Raina');
+  assert.ok(pm);
+
+  const jobs = await store.list('queue');
+  const provJob = jobs.find((j) => j.type === 'pm.provision' && j.payload.pmId === pm.id);
+  assert.ok(provJob, 'pm.provision retry job was queued');
+
+  // Release maintenance lock and process queue
+  await store.unlock('reconcile', maintLockOwner);
+
+  // Process the queue
+  const processed = await queue.process();
+  assert.ok(processed >= 1, 'queue processed pm.provision');
+
+  // Verify workspace was provisioned
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.provisioningStatus, 'complete', 'PM workspace provisioned after queue retry');
+});
+
+test('Step 2: Approval flow failure after role creation allows subsequent manual or retry provisioning', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store } = ctx;
+
+  const pm = await state.createPm({ name: 'Kavita Sen', discordUserId: 'user_kavita' });
+  const approvalLockOwner = `approval:admin2:${Date.now()}:xyz89`;
+  await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+
+  // Role created during approval
+  const discordRole = await adapter.createRole({ name: 'PM - Kavita Sen' });
+  const res = await handleRoleCreate(ctx, discordRole);
+  assert.equal(res.activeApproval, true);
+
+  // Simulate approval flow crashing / aborting and releasing its lock
+  await store.unlock(`pm:${pm.id}`, approvalLockOwner);
+
+  // An admin or self-healing panel refresh runs provisionPmWorkspace
+  const provRes = await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+  assert.equal(provRes.ok, true, 'workspace provisioning succeeds after approval lock release');
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.provisioningStatus, 'complete', 'PM workspace provisioned');
+});
+
+test('Step 2: End-to-end approval failure recovery via queued pm.provision job without manual action or restart', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store, queue } = ctx;
+
+  const pm = await state.createPm({ name: 'Ananya Roy', discordUserId: 'user_ananya' });
+  const approvalLockOwner = `approval:admin_e2e:${Date.now()}:tok1`;
+  await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+
+  // 1. PM roleCreate fires during approval
+  const discordRole = await adapter.createRole({ name: 'PM - Ananya Roy' });
+  const res = await handleRoleCreate(ctx, discordRole);
+
+  assert.equal(res.handled, true);
+  assert.equal(res.activeApproval, true, 'detects active approval ownership');
+  assert.equal(res.provisioned, false, 'does not duplicate provisioning while approval runs');
+
+  // 2. Verify that pm.provision recovery job was persisted in queue store
+  const jobs = await store.list('queue');
+  const recoveryJob = jobs.find((j) => j.type === 'pm.provision' && j.payload.pmId === pm.id);
+  assert.ok(recoveryJob, 'pm.provision recovery job was enqueued in store');
+  assert.equal(recoveryJob.id, `pm_provision_pm_prov_${pm.id}`);
+
+  // 3. Simulate approval failure: approval workflow crashes and releases its lock
+  await store.unlock(`pm:${pm.id}`, approvalLockOwner);
+
+  // 4. Without directly calling provisionPmWorkspace, process the queue
+  const processed = await queue.process();
+  assert.ok(processed >= 1, 'queue processed the recovery job');
+
+  // 5. Verify the PM workspace reaches provisioningStatus: 'complete'
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.provisioningStatus, 'complete', 'PM workspace reached complete via recovery job');
+});
+
+test('Step 2: Queue processing while approval still holds lock retries safely with backoff', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store, queue } = ctx;
+
+  const pm = await state.createPm({ name: 'Vikram Seth', discordUserId: 'user_vikram' });
+  const approvalLockOwner = `approval:admin_contention:${Date.now()}:tok2`;
+  await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+
+  // PM roleCreate enqueues recovery job
+  const discordRole = await adapter.createRole({ name: 'PM - Vikram Seth' });
+  await handleRoleCreate(ctx, discordRole);
+
+  // Process queue while approval still holds the lock
+  const processed = await queue.process();
+  assert.equal(processed, 0, 'did not complete successfully because lock was held');
+
+  // Job should be in retry state (nextAt in future, attempts = 1)
+  const jobs = await store.list('queue');
+  const job = jobs.find((j) => j.type === 'pm.provision' && j.payload.pmId === pm.id);
+  assert.ok(job);
+  assert.equal(job.attempts, 1);
+  assert.ok(job.nextAt > Date.now());
+  assert.match(job.lastError, /Could not acquire distributed workspace provisioning lock/);
+
+  // Now approval finishes or fails, releasing the lock
+  await store.unlock(`pm:${pm.id}`, approvalLockOwner);
+
+  // Fast-forward nextAt to simulate backoff passing
+  await store.merge('queue', job.id, { nextAt: Date.now() - 1000 });
+
+  // Process queue again
+  const secondRun = await queue.process();
+  assert.equal(secondRun, 1, 'job processed after lock released');
+
+  const updatedPm = await state.getPm(pm.id);
+  assert.equal(updatedPm.provisioningStatus, 'complete');
+});
+
+test('Step 2: Successful approval followed by queued provisioning is idempotent', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store, queue } = ctx;
+
+  const pm = await state.createPm({ name: 'Sunita Rao', discordUserId: 'user_sunita' });
+  const approvalLockOwner = `approval:admin_idem:${Date.now()}:tok3`;
+  await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+
+  // Role created during approval -> enqueues recovery job
+  const discordRole = await adapter.createRole({ name: 'PM - Sunita Rao' });
+  await handleRoleCreate(ctx, discordRole);
+
+  // Simulate approval workflow completing workspace provisioning successfully
+  await store.unlock(`pm:${pm.id}`, approvalLockOwner);
+  await provisionPmWorkspace(ctx, pm.id, { welcome: false });
+
+  const pmAfterApproval = await state.getPm(pm.id);
+  assert.equal(pmAfterApproval.provisioningStatus, 'complete');
+  const firstProvisionedAt = pmAfterApproval.provisionedAt;
+
+  // Now queue processes the recovery job
+  const processed = await queue.process();
+  assert.equal(processed, 1, 'recovery job ran to completion');
+
+  // Verify workspace is still intact and not corrupted or duplicated
+  const pmAfterQueue = await state.getPm(pm.id);
+  assert.equal(pmAfterQueue.provisioningStatus, 'complete');
+  assert.equal(pmAfterQueue.name, 'Sunita Rao');
+});
+
+test('Step 2: Queue persistence failure is not swallowed and surfaces appropriately', async () => {
+  const ctx = await setupDynamicEnv();
+  const { state, adapter, store } = ctx;
+
+  const pm = await state.createPm({ name: 'Faulty Queue PM', discordUserId: 'user_faulty' });
+  const approvalLockOwner = `approval:admin_fault:${Date.now()}:tok4`;
+  await store.tryLock(`pm:${pm.id}`, approvalLockOwner, 30_000);
+
+  // Broken queue where enqueue throws
+  const brokenCtx = {
+    ...ctx,
+    queue: {
+      enqueue: async () => {
+        throw new Error('Firestore write quota exceeded on queue');
+      },
+    },
+  };
+
+  const discordRole = await adapter.createRole({ name: 'PM - Faulty Queue PM' });
+
+  // handleRoleCreate must not silently swallow enqueue failure
+  await assert.rejects(
+    async () => {
+      await handleRoleCreate(brokenCtx, discordRole);
+    },
+    /Firestore write quota exceeded on queue/
+  );
 });
