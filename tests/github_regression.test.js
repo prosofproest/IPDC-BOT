@@ -876,3 +876,387 @@ test('Activity.summarize: handles server-wide summary payload without branches p
   const line = await monitoring.aiLine('server', serverPayload);
   assert.equal(line, 'Consolidated 2 commits across all PM repositories.');
 });
+
+test('monitoring: loadCalendars retrieves individual profile contributions independently of PM repo', async () => {
+  const { monitoring, ctx } = setupMonitoringEnv();
+
+  const members = [
+    { id: 'm1', pmId: 'pm_alpha', status: 'approved', github: { username: 'alice_dev' } },
+    { id: 'm2', pmId: 'pm_beta', status: 'approved', github: { username: 'bob_coder' } },
+    { id: 'm3', pmId: 'pm_alpha', status: 'approved', github: null },
+  ];
+
+  const fetchedUsers = [];
+  ctx.github = {
+    enabled: true,
+    contributionCalendar: async (username, from, to) => {
+      fetchedUsers.push(username);
+      if (username === 'alice_dev') {
+        return {
+          total: 120,
+          days: [
+            { date: '2026-11-20', count: 5 },
+            { date: '2026-11-21', count: 10 },
+          ],
+        };
+      }
+      if (username === 'bob_coder') {
+        return {
+          total: 45,
+          days: [
+            { date: '2026-11-20', count: 3 },
+          ],
+        };
+      }
+      throw new Error('user not found');
+    },
+  };
+
+  // Provide empty snapshots — proving individual heatmaps do not depend on PM configured repository
+  const cals = await monitoring.loadCalendars(members, 20, []);
+
+  assert.deepEqual(fetchedUsers.sort(), ['alice_dev', 'bob_coder']);
+  assert.equal(cals.has('m3'), false, 'member without github username is omitted');
+
+  const cal1 = cals.get('m1');
+  assert.equal(cal1.username, 'alice_dev');
+  assert.equal(cal1.source, 'github');
+  assert.equal(cal1.total, 120);
+  assert.equal(cal1.counts.get('2026-11-20'), 5);
+  assert.equal(cal1.counts.get('2026-11-21'), 10);
+
+  const cal2 = cals.get('m2');
+  assert.equal(cal2.username, 'bob_coder');
+  assert.equal(cal2.source, 'github');
+  assert.equal(cal2.total, 45);
+  assert.equal(cal2.counts.get('2026-11-20'), 3);
+  assert.equal(cal2.counts.has('2026-11-21'), false, 'does not leak or mirror other member counts');
+});
+
+test('monitoring: heatmapPayload preserves individual member identities and sub-handles', async () => {
+  const { monitoring, state } = setupMonitoringEnv();
+  await state.saveSettings({ maxHeatmapMembersInline: 5, heatmapWeeks: 20 });
+
+  const members = [
+    { id: 'u1', github: { username: 'alice_gh' }, status: 'approved' },
+    { id: 'u2', github: { username: 'bob_gh' }, status: 'approved' },
+  ];
+  const cals = new Map([
+    ['u1', { username: 'alice_gh', source: 'github', total: 50, counts: new Map([['2026-11-20', 50]]) }],
+    ['u2', { username: 'bob_gh', source: 'github', total: 20, counts: new Map([['2026-11-20', 20]]) }],
+  ]);
+
+  const payload = await monitoring.heatmapPayload(cals, members);
+  assert.equal(payload.embeds.length, 1);
+  assert.equal(payload.files.length, 1);
+  assert.equal(payload.embeds[0].data.title, 'GITHUB CONTRIBUTION HEATMAPS');
+  assert.match(payload.embeds[0].data.description, /2 registered members/);
+});
+
+test('monitoring: leaderboardPayload displays PM/team identity and individual team members', () => {
+  const { monitoring } = setupMonitoringEnv();
+
+  const pms = [
+    { id: 'pm_1', name: 'Alpha Tech', discordUserId: 'pm_user_1', repo: { owner: 'org', name: 'alpha-repo' } },
+    { id: 'pm_2', name: 'Beta Innovators', discordUserId: 'pm_user_2', repo: null },
+  ];
+
+  const members = [
+    { id: 'u1', pmId: 'pm_1', github: { username: 'alice' } },
+    { id: 'u2', pmId: 'pm_1', github: { username: 'bob' } },
+    { id: 'u3', pmId: 'pm_2', github: { username: 'charlie' } },
+  ];
+
+  const names = new Map([
+    ['u1', 'Alice'],
+    ['u2', 'Bob'],
+    ['u3', 'Charlie'],
+  ]);
+
+  const today = dayKeyIST(new Date());
+  const snaps = [
+    {
+      pmId: 'pm_1',
+      ok: true,
+      commits: [
+        { userId: 'u1', date: new Date().toISOString() },
+        { userId: 'u1', date: new Date().toISOString() },
+        { userId: 'u2', date: new Date().toISOString() },
+      ],
+    },
+    {
+      pmId: 'pm_2',
+      ok: false,
+      error: 'repository not set',
+      commits: [],
+    },
+  ];
+
+  const payload = monitoring.leaderboardPayload(new Map(), members, names, 30, { pms, snaps });
+  assert.equal(payload.embeds.length, 1);
+  const emb = payload.embeds[0];
+  assert.equal(emb.data.title, 'TEAM CONTRIBUTION LEADERBOARD — LAST 30 DAYS');
+  assert.equal(emb.data.fields.length, 2);
+
+  // Field 1: Team Alpha Tech with PM identity, repo link, and ranked members
+  const field1 = emb.data.fields[0];
+  assert.match(field1.name, /Team Alpha Tech/);
+  assert.match(field1.name, /PM: <@pm_user_1>/);
+  assert.match(field1.value, /org\/alpha-repo/);
+  assert.match(field1.value, /\*\*1\.\*\* Alice \(<@u1>\) — 2 commits/);
+  assert.match(field1.value, /\*\*2\.\*\* Bob \(<@u2>\) — 1 commit/);
+
+  // Field 2: Team Beta Innovators without repo
+  const field2 = emb.data.fields[1];
+  assert.match(field2.name, /Team Beta Innovators/);
+  assert.match(field2.value, /Repository not configured/);
+});
+
+test('GitHubClient: contributionCalendar falls back to public profile scraping on GraphQL failure', async () => {
+  const client = new GitHubClient({ enabled: true, token: 'fake_token' });
+
+  // Stub GraphQL to simulate permission rejection or unsupported auth
+  client.octokit.graphql = async () => {
+    const err = new Error('Resource not accessible by integration');
+    err.status = 403;
+    throw err;
+  };
+
+  // Mock global fetch for the public contributions endpoint
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (url.includes('github.com/users/test_user/contributions')) {
+      const mockHtml = `
+        <div id="user-profile-frame">
+          <table class="ContributionCalendar-grid">
+            <tr>
+              <td id="day-0-1" data-date="2026-11-28" data-level="1"></td>
+              <tool-tip for="day-0-1">4 contributions on November 28th.</tool-tip>
+              <td id="day-0-2" data-date="2026-11-29" data-level="2"></td>
+              <tool-tip for="day-0-2">12 contributions on November 29th.</tool-tip>
+            </tr>
+          </table>
+        </div>
+      `;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => mockHtml,
+      };
+    }
+    return originalFetch(url);
+  };
+
+  try {
+    const res = await client.contributionCalendar('test_user', '2026-11-01T00:00:00.000Z', '2026-11-30T23:59:59.000Z');
+    assert.equal(res.total, 16);
+    assert.equal(res.days.length, 2);
+    assert.equal(res.days[0].date, '2026-11-28');
+    assert.equal(res.days[0].count, 4);
+    assert.equal(res.days[1].date, '2026-11-29');
+    assert.equal(res.days[1].count, 12);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('GitHubClient: contributionCalendar parser tooltip validation and data-level checks', async () => {
+  const originalFetch = globalThis.fetch;
+
+  function createTestClient(mockHtml) {
+    const client = new GitHubClient({ enabled: true, token: 'fake_token' });
+    client.octokit.graphql = async () => {
+      const err = new Error('GraphQL unavailable');
+      err.status = 403;
+      throw err;
+    };
+    globalThis.fetch = async (url) => {
+      if (url.includes('/contributions')) {
+        return { ok: true, status: 200, text: async () => mockHtml };
+      }
+      return originalFetch(url);
+    };
+    return client;
+  }
+
+  try {
+    // 1. Positive-level day with a valid tooltip
+    const validHtml = `
+      <table>
+        <tr>
+          <td id="day-1" data-date="2026-11-25" data-level="2"></td>
+          <tool-tip for="day-1">7 contributions on November 25th.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c1 = createTestClient(validHtml);
+    const r1 = await c1.contributionCalendar('u_valid', '2026-11-01', '2026-11-30');
+    assert.equal(r1.total, 7);
+    assert.equal(r1.days[0].count, 7);
+
+    // 2. Positive-level day with a missing tooltip (must throw Error)
+    const missingTipHtml = `
+      <table>
+        <tr>
+          <td id="day-2" data-date="2026-11-26" data-level="1"></td>
+        </tr>
+      </table>
+    `;
+    const c2 = createTestClient(missingTipHtml);
+    await assert.rejects(
+      () => c2.contributionCalendar('u_missing_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-26 .* has data-level 1 but missing or unparseable tooltip/
+    );
+
+    // 3. Positive-level day with malformed tooltip text (must throw Error)
+    const malformedTipHtml = `
+      <table>
+        <tr>
+          <td id="day-3" data-date="2026-11-27" data-level="3"></td>
+          <tool-tip for="day-3">Some random unparseable description</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c3 = createTestClient(malformedTipHtml);
+    await assert.rejects(
+      () => c3.contributionCalendar('u_malformed_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-27 .* has data-level 3 but missing or unparseable tooltip/
+    );
+
+    // 4. Zero-level day with a missing tooltip (may safely remain at 0)
+    const zeroMissingTipHtml = `
+      <table>
+        <tr>
+          <td id="day-4" data-date="2026-11-28" data-level="0"></td>
+        </tr>
+      </table>
+    `;
+    const c4 = createTestClient(zeroMissingTipHtml);
+    const r4 = await c4.contributionCalendar('u_zero_missing', '2026-11-01', '2026-11-30');
+    assert.equal(r4.total, 0);
+    assert.equal(r4.days[0].count, 0);
+
+    // 5. Correct actual counts for multiple contribution days
+    const multiHtml = `
+      <table>
+        <tr>
+          <td id="d-1" data-date="2026-11-20" data-level="1"></td>
+          <tool-tip for="d-1">1 contribution on November 20th.</tool-tip>
+          <td id="d-2" data-date="2026-11-21" data-level="0"></td>
+          <tool-tip for="d-2">No contributions on November 21st.</tool-tip>
+          <td id="d-3" data-date="2026-11-22" data-level="4"></td>
+          <tool-tip for="d-3">25 contributions on November 22nd.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c5 = createTestClient(multiHtml);
+    const r5 = await c5.contributionCalendar('u_multi', '2026-11-01', '2026-11-30');
+    assert.equal(r5.total, 26);
+    assert.equal(r5.days.length, 3);
+    assert.equal(r5.days[0].count, 1);
+    assert.equal(r5.days[1].count, 0);
+    assert.equal(r5.days[2].count, 25);
+
+    // 6. Missing data-level attribute WITH a valid tooltip -> uses tooltip count
+    const missingLevelValidTipHtml = `
+      <table>
+        <tr>
+          <td id="d-6" data-date="2026-11-15"></td>
+          <tool-tip for="d-6">8 contributions on November 15th.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c6 = createTestClient(missingLevelValidTipHtml);
+    const r6 = await c6.contributionCalendar('u_no_level_valid_tip', '2026-11-01', '2026-11-30');
+    assert.equal(r6.total, 8);
+    assert.equal(r6.days[0].count, 8);
+
+    // 7. Malformed data-level attribute WITH a valid tooltip -> uses tooltip count
+    const malformedLevelValidTipHtml = `
+      <table>
+        <tr>
+          <td id="d-7" data-date="2026-11-16" data-level="unknown"></td>
+          <tool-tip for="d-7">14 contributions on November 16th.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c7 = createTestClient(malformedLevelValidTipHtml);
+    const r7 = await c7.contributionCalendar('u_bad_level_valid_tip', '2026-11-01', '2026-11-30');
+    assert.equal(r7.total, 14);
+    assert.equal(r7.days[0].count, 14);
+
+    // 8. Missing data-level attribute AND missing tooltip -> must reject
+    const missingLevelMissingTipHtml = `
+      <table>
+        <tr>
+          <td id="d-8" data-date="2026-11-17"></td>
+        </tr>
+      </table>
+    `;
+    const c8 = createTestClient(missingLevelMissingTipHtml);
+    await assert.rejects(
+      () => c8.contributionCalendar('u_no_level_no_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-17 .* has missing or invalid tooltip and missing or invalid data-level/
+    );
+
+    // 9. Malformed data-level attribute AND missing tooltip -> must reject
+    const malformedLevelMissingTipHtml = `
+      <table>
+        <tr>
+          <td id="d-9" data-date="2026-11-18" data-level="not-a-number"></td>
+        </tr>
+      </table>
+    `;
+    const c9 = createTestClient(malformedLevelMissingTipHtml);
+    await assert.rejects(
+      () => c9.contributionCalendar('u_bad_level_no_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-18 .* has missing or invalid tooltip and missing or invalid data-level/
+    );
+
+    // 10. Malformed data-level attribute AND malformed tooltip -> must reject
+    const malformedLevelMalformedTipHtml = `
+      <table>
+        <tr>
+          <td id="d-10" data-date="2026-11-19" data-level="invalid"></td>
+          <tool-tip for="d-10">Unparseable text</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c10 = createTestClient(malformedLevelMalformedTipHtml);
+    await assert.rejects(
+      () => c10.contributionCalendar('u_bad_level_bad_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-19 .* has missing or invalid tooltip and missing or invalid data-level/
+    );
+
+    // 11. data-level > 0 with valid "No contributions" tooltip -> must reject
+    const levelPositiveZeroTipHtml = `
+      <table>
+        <tr>
+          <td id="d-11" data-date="2026-11-10" data-level="2"></td>
+          <tool-tip for="d-11">No contributions on November 10th.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c11 = createTestClient(levelPositiveZeroTipHtml);
+    await assert.rejects(
+      () => c11.contributionCalendar('u_pos_level_zero_tip', '2026-11-01', '2026-11-30'),
+      /Inconsistent contribution calendar: day 2026-11-10 .* has data-level 2 but tooltip reports zero contributions/
+    );
+
+    // 12. data-level === 0 with valid "No contributions" tooltip -> accepted as zero
+    const levelZeroZeroTipHtml = `
+      <table>
+        <tr>
+          <td id="d-12" data-date="2026-11-11" data-level="0"></td>
+          <tool-tip for="d-12">No contributions on November 11th.</tool-tip>
+        </tr>
+      </table>
+    `;
+    const c12 = createTestClient(levelZeroZeroTipHtml);
+    const r12 = await c12.contributionCalendar('u_zero_level_zero_tip', '2026-11-01', '2026-11-30');
+    assert.equal(r12.total, 0);
+    assert.equal(r12.days[0].count, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

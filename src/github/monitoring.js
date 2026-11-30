@@ -17,12 +17,13 @@ export class Monitoring {
   get c() { return this.ctx; }
 
   // ------------------------------------------------------------------ data
-  async loadCalendars(members, weeks, snapshots) {
+  async loadCalendars(members, weeks, snapshots = []) {
     const out = new Map(); const from = new Date(Date.now() - (weeks * 7 + 7) * DAY).toISOString(); const to = new Date().toISOString();
     const commitsByUser = new Map();
-    for (const d of snapshots) if (d.ok) for (const c of d.commits) if (c.userId) (commitsByUser.get(c.userId) || commitsByUser.set(c.userId, []).get(c.userId)).push(c);
+    for (const d of (snapshots || [])) if (d.ok) for (const c of (d.commits || [])) if (c.userId) (commitsByUser.get(c.userId) || commitsByUser.set(c.userId, []).get(c.userId)).push(c);
     await mapLimit(members, 4, async (m) => {
-      const username = m.github.username;
+      const username = m.github?.username;
+      if (!username) return;
       try {
         const cal = await this.c.github.contributionCalendar(username, from, to);
         out.set(m.id, { username, source: 'github', total: cal.total, counts: new Map(cal.days.filter((d) => d.count > 0).map((d) => [d.date, d.count])) });
@@ -78,7 +79,65 @@ export class Monitoring {
     return { embeds: [e], files: [file], components, hashExtra: sha(png) };
   }
 
-  leaderboardPayload(cals, members, names, days) {
+  leaderboardPayload(cals, members, names, days, { pms = [], snaps = [] } = {}) {
+    const cut = dayKeyIST(new Date(Date.now() - days * DAY));
+
+    // If PMs and repo snapshots are provided, render team-specific leaderboards with PM identity
+    if (pms.length > 0 && snaps.length > 0) {
+      const pmSections = [];
+      for (const pm of pms) {
+        const snap = snaps.find((s) => s.pmId === pm.id);
+        const repoStr = pm.repo ? `[${pm.repo.owner}/${pm.repo.name}](https://github.com/${pm.repo.owner}/${pm.repo.name})` : '*(Repository not configured)*';
+        const teamMembers = members.filter((m) => m.pmId === pm.id);
+
+        if (!snap?.ok || !pm.repo) {
+          const reason = !pm.repo ? 'Repository not configured.' : (snap?.error || 'Activity unavailable.');
+          pmSections.push({
+            name: `📁 Team ${pm.name}`,
+            value: `Repository: ${repoStr}\n*${reason}*`,
+          });
+          continue;
+        }
+
+        // Calculate member commits to this PM repository within the specified window
+        const memberCounts = new Map();
+        for (const m of teamMembers) memberCounts.set(m.id, 0);
+
+        for (const c of (snap.commits || [])) {
+          if (!c.userId) continue;
+          const cDate = dayKeyIST(new Date(c.date));
+          if (cDate >= cut) {
+            memberCounts.set(c.userId, (memberCounts.get(c.userId) || 0) + 1);
+          }
+        }
+
+        const rankedTeam = teamMembers
+          .map((m) => ({ m, count: memberCounts.get(m.id) || 0 }))
+          .sort((a, b) => b.count - a.count);
+
+        const maxCount = rankedTeam[0]?.count || 0;
+        const lines = rankedTeam.map((r, i) => {
+          const name = names.get(r.m.id) || `<@${r.m.id}>`;
+          return `**${i + 1}.** ${name} (<@${r.m.id}>) — ${r.count} commit${r.count === 1 ? '' : 's'} \`${bar(r.count, maxCount, 8)}\``;
+        });
+
+        pmSections.push({
+          name: `📁 Team ${pm.name} (PM: <@${pm.discordUserId}>)`,
+          value: `Repository: ${repoStr}\n` + (lines.length ? lines.join('\n') : 'No registered team members yet.'),
+        });
+      }
+
+      const e = embed({
+        title: `TEAM CONTRIBUTION LEADERBOARD — LAST ${days} DAYS`,
+        color: BRAND.accent,
+        description: `Team repository contributions over the last ${days} days.\nUpdated ${fmtIST(Date.now())}`,
+        fields: pmSections.slice(0, 25),
+        footer: NOTE,
+      });
+      return { embeds: [e], allowedMentions: { parse: [] } };
+    }
+
+    // Default / fallback server-wide ranking
     const ranked = members.filter((m) => cals.has(m.id)).map((m) => ({ m, n: this.windowTotal(cals.get(m.id), days), src: cals.get(m.id).source }))
       .sort((a, b) => b.n - a.n).slice(0, 15);
     const max = ranked[0]?.n || 0;
@@ -172,8 +231,9 @@ export class Monitoring {
     const { messages, state } = this.c; const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
     const s = await state.settings(); const names = await this.names(members.map((m) => m.id));
     if (!pmIds) {
+      const pmsAll = await state.pms();
       await messages.ensure('dash:heatmap', 'ch:github-contributions', await this.heatmapPayload(cals, members));
-      await messages.ensure('dash:leaderboard', 'ch:contribution-leaderboard', this.leaderboardPayload(cals, members, names, s.leaderboardDays));
+      await messages.ensure('dash:leaderboard', 'ch:contribution-leaderboard', this.leaderboardPayload(cals, members, names, s.leaderboardDays, { pms: pmsAll, snaps }));
     }
     const ai = snaps.length ? await this.aiLine('server', { ok: true, repo: 'all PM repositories', commits: snaps.flatMap((d) => (d.ok ? d.commits : [])), pulls: snaps.flatMap((d) => (d.ok ? d.pulls : [])) }) : null;
     await messages.ensure('dash:server-activity', 'ch:server-activity', await this.serverActivityPayload(snaps, ai));

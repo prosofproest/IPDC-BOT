@@ -152,15 +152,83 @@ export class GitHubClient {
     });
   }
 
-  /** Public contribution calendar for a user (GraphQL). Returns { total, days:[{date,count}] }. */
+  /** Public contribution calendar for a user (GraphQL, with fallback to public profile scraping). Returns { total, days:[{date,count}] }. */
   async contributionCalendar(username, from, to) {
     return this._cached(`cal:${username}:${from}`, 5 * 60_000, async () => {
-      const q = `query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){contributionsCollection(from:$from,to:$to){contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}}}}`;
-      const res = await this._call(() => this.octokit.graphql(q, { login: username, from, to }));
-      const cal = res.user?.contributionsCollection?.contributionCalendar;
-      if (!cal) throw new Error('calendar unavailable');
-      const days = cal.weeks.flatMap((w) => w.contributionDays.map((d) => ({ date: d.date, count: d.contributionCount })));
-      return { total: cal.totalContributions, days };
+      // 1. Try GraphQL if available
+      try {
+        const q = `query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){contributionsCollection(from:$from,to:$to){contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}}}}`;
+        const res = await this._call(() => this.octokit.graphql(q, { login: username, from, to }));
+        const cal = res.user?.contributionsCollection?.contributionCalendar;
+        if (cal?.weeks) {
+          const days = cal.weeks.flatMap((w) => w.contributionDays.map((d) => ({ date: d.date, count: d.contributionCount })));
+          return { total: cal.totalContributions, days };
+        }
+      } catch (err) {
+        log.debug(`GraphQL calendar lookup failed for ${username} (${err.message}), attempting public profile fallback`);
+      }
+
+      // 2. Fallback to public GitHub profile contributions HTML
+      try {
+        const res = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions`, {
+          headers: { 'User-Agent': 'ipdc-discord-bot' },
+        });
+        if (!res.ok) {
+          throw new Error(`Public profile fetch failed with HTTP ${res.status}`);
+        }
+        const html = await res.text();
+        const dayMap = new Map();
+        const tdRe = /<td\b([^>]*)>/g;
+        let m;
+        while ((m = tdRe.exec(html)) !== null) {
+          const attrs = m[1];
+          const dateM = attrs.match(/data-date="(\d{4}-\d{2}-\d{2})"/);
+          const idM = attrs.match(/id="([^"]+)"/);
+          const levelM = attrs.match(/data-level="(\d+)"/);
+          if (dateM && idM) {
+            const level = levelM ? parseInt(levelM[1], 10) : null;
+            dayMap.set(idM[1], { date: dateM[1], level, count: null });
+          }
+        }
+        const tipRe = /<tool-tip[^>]*for="([^"]+)"[^>]*>([\s\S]*?)<\/tool-tip>/g;
+        while ((m = tipRe.exec(html)) !== null) {
+          const entry = dayMap.get(m[1]);
+          if (entry) {
+            const countMatch = m[2].trim().match(/^(\d+)\s+contribution/i);
+            if (countMatch) {
+              entry.count = parseInt(countMatch[1], 10);
+            } else if (/^no\s+contributions/i.test(m[2].trim())) {
+              entry.count = 0;
+            }
+          }
+        }
+        for (const [id, entry] of dayMap) {
+          if (entry.count !== null) {
+            // Valid tooltip provided exact count
+            if (entry.count === 0 && entry.level !== null && entry.level > 0) {
+              throw new Error(`Inconsistent contribution calendar: day ${entry.date} (${id}) has data-level ${entry.level} but tooltip reports zero contributions`);
+            }
+            continue;
+          }
+          if (entry.level === null) {
+            throw new Error(`Inconsistent contribution calendar: day ${entry.date} (${id}) has missing or invalid tooltip and missing or invalid data-level`);
+          }
+          if (entry.level > 0) {
+            throw new Error(`Inconsistent contribution calendar: day ${entry.date} (${id}) has data-level ${entry.level} but missing or unparseable tooltip`);
+          }
+          // entry.level === 0 and tooltip missing: safe to remain 0
+          entry.count = 0;
+        }
+        const fromDate = from ? from.slice(0, 10) : null;
+        const toDate = to ? to.slice(0, 10) : null;
+        const allDays = [...dayMap.values()].map((d) => ({ date: d.date, count: d.count })).sort((a, b) => a.date.localeCompare(b.date));
+        const filteredDays = allDays.filter((d) => (!fromDate || d.date >= fromDate) && (!toDate || d.date <= toDate));
+        const total = filteredDays.reduce((sum, d) => sum + d.count, 0);
+        return { total, days: filteredDays };
+      } catch (fallbackErr) {
+        log.warn(`Public profile calendar fallback failed for ${username}: ${fallbackErr.message}`);
+        throw fallbackErr;
+      }
     });
   }
 }
