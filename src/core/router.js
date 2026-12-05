@@ -33,7 +33,7 @@ export class Router {
       const msg = { content: 'Something went wrong while handling that action. The incident was logged. Please try again or open a support ticket.', flags: MessageFlags.Ephemeral };
       try {
         if (i.deferred && !i.replied) {
-          await i.editReply(msg);
+          await i.editReply({ ...msg, flags: undefined });
           i.replied = true;
         } else if (i.replied || i.deferred) {
           await i.followUp(msg);

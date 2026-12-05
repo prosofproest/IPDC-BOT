@@ -1,7 +1,9 @@
+import { AttachmentBuilder } from 'discord.js';
 import PDFDocument from 'pdfkit';
 import { createLogger } from '../utils/logger.js';
-import { dayKeyIST, fmtIST, mapLimit } from '../utils/misc.js';
-import { LOGO_PATH } from '../ui.js';
+import { dayKeyIST, fmtIST, mapLimit, truncate } from '../utils/misc.js';
+import { BRAND } from '../config/constants.js';
+import { embed, LOGO_PATH } from '../ui.js';
 import { Activity } from './activity.js';
 
 const log = createLogger('reports');
@@ -56,53 +58,143 @@ export async function buildPmReportPdf({ pm, data, names, details, summary, unti
 }
 
 export class Reports {
-  constructor(ctx) { this.ctx = ctx; }
+  constructor(ctx) {
+    this.ctx = ctx;
+    this._deliveryLocks = new Map();
+  }
 
-  async runAll(snaps) {
-    for (const pm of await this.ctx.state.pms()) {
-      const d = snaps.find((x) => x.pmId === pm.id);
-      if (!d?.ok) { await this.status(pm, 'skipped', d?.error || 'no data'); continue; }
-      await this.runPm(pm, d).catch((e) => log.error(`report failed for ${pm.name}`, e));
+  async _withDeliveryLock(lockKey, fn) {
+    const prev = this._deliveryLocks.get(lockKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    this._deliveryLocks.set(lockKey, run);
+    try {
+      return await run;
+    } finally {
+      if (this._deliveryLocks.get(lockKey) === run) {
+        this._deliveryLocks.delete(lockKey);
+      }
     }
   }
 
-  async status(pm, status, error) {
-    const rec = { status, error: error || null, at: Date.now() };
-    await this.ctx.store.set('reportStatus', pm.id, rec);
-    this.ctx.monitoring.reportStatus.set(pm.id, rec);
-    await this.ctx.audit.log({ action: `report.${status}`, details: { pmId: pm.id, error } });
+  async runAll(snaps, { untilMs = Date.now() } = {}) {
+    for (const pm of await this.ctx.state.pms()) {
+      const d = snaps.find((x) => x.pmId === pm.id);
+      if (!d?.ok) { await this.status(pm, 'skipped', d?.error || 'no data'); continue; }
+      await this.runPm(pm, d, { untilMs }).catch((e) => log.error(`report failed for ${pm.name}`, e));
+    }
   }
 
-  async runPm(pm, data, { untilMs = Date.now(), attempt = 0 } = {}) {
-    const { mailer, state, ai, github } = this.ctx; const sinceMs = untilMs - DAY;
-    const settings = await state.settings();
-    const to = [...new Set([...(this.ctx.cfg.smtp.recipients || []), ...(settings.reportRecipients || [])])];
+  async status(pm, status, error, { dayKey = null } = {}) {
+    const rec = { status, error: error || null, at: Date.now(), ...(dayKey ? { dayKey } : {}) };
+    await this.ctx.store.set('reportStatus', pm.id, rec);
+    this.ctx.monitoring?.reportStatus?.set(pm.id, rec);
+    await this.ctx.audit.log({
+      action: `report.${status}`,
+      level: status === 'failed' ? 'error' : 'info',
+      details: { pmId: pm.id, ...(dayKey ? { dayKey } : {}), ...(error ? { error } : {}) },
+    });
+  }
+
+  async hasDelivered(pmId, dayKey) {
+    if (!dayKey) return false;
+    const rec = await this.ctx.store.get('reportDeliveries', `${dayKey}_${pmId}`);
+    if (rec?.sentAt || rec?.messageId) return true;
+    const st = await this.ctx.store.get('reportStatus', pmId);
+    return Boolean(st?.status === 'sent' && st?.dayKey === dayKey);
+  }
+
+  buildDailyReportEmbed({ pm, data, commits, pulls, branchesActive, summary, untilMs, sinceMs, dayKey }) {
+    const summaryBlock = summary ? `\n\n**Summary**\n${truncate(summary, 1000)}` : '';
+    const desc = truncate(
+      `**PM / Team:** ${pm.name} (<@${pm.discordUserId}>)\n` +
+      `**Repository:** [${data.repo}](https://github.com/${data.repo})\n` +
+      `**Report Date:** ${dayKey} IST\n` +
+      `**Period:** ${fmtIST(sinceMs)} to ${fmtIST(untilMs)}${summaryBlock}`,
+      3900
+    );
+    return embed({
+      title: truncate(`DAILY GITHUB REPORT — ${pm.name}`, 256),
+      color: BRAND.accent,
+      description: desc,
+      fields: [
+        { name: 'Commits (24h)', value: String(commits.length), inline: true },
+        { name: 'Pull Requests Touched', value: String(pulls.length), inline: true },
+        { name: 'Active Branches', value: `${branchesActive.size} / ${(data.branches || []).length}`, inline: true },
+      ],
+      footer: 'Activity counts are evidence of GitHub activity, not a definitive productivity score.',
+    });
+  }
+
+  async runPm(pm, data, { untilMs = Date.now(), fromRetry = false } = {}) {
+    const dayKey = dayKeyIST(new Date(untilMs));
+    return this._withDeliveryLock(`${dayKey}_${pm.id}`, () => this._deliverPm(pm, data, { untilMs, dayKey, fromRetry }));
+  }
+
+  async _deliverPm(pm, data, { untilMs, dayKey, fromRetry = false }) {
+    const { ai, github, store, messages, queue } = this.ctx;
+    const sinceMs = untilMs - DAY;
+
+    if (await this.hasDelivered(pm.id, dayKey)) {
+      return { pdf: null, sent: true, alreadySent: true };
+    }
+
     const commits = data.commits.filter((c) => { const t = new Date(c.date).getTime(); return t > sinceMs && t <= untilMs; });
+    const pulls = data.pulls.filter((p) => new Date(p.updatedAt).getTime() > sinceMs);
+    const branchesActive = new Set(commits.flatMap((c) => c.branches || []));
     const details = new Map();
     await mapLimit(commits.slice(0, 100), 4, async (c) => { try { details.set(c.sha, await github.commitDetail(pm.repo.owner, pm.repo.name, c.sha)); } catch { /* stats optional */ } });
     const names = await this.ctx.monitoring.names([...new Set(commits.map((c) => c.userId).filter(Boolean))]);
     let summary = null;
     if (commits.length) summary = (await ai.summarizeActivity({ repo: data.repo, days: 1, commits: commits.length, prs: data.pulls.length, subjects: commits.map((c) => c.message) })).text;
     const pdf = await buildPmReportPdf({ pm, data, names, details, summary, untilMs, sinceMs });
-    const filename = `IPDC-${pm.slug}-${dayKeyIST(new Date(untilMs))}.pdf`;
-    if (!mailer.enabled || !to.length) { await this.status(pm, 'skipped', !mailer.enabled ? 'SMTP not configured' : 'no recipients configured'); return { pdf, sent: false }; }
+    const filename = `IPDC-${pm.slug}-${dayKey}.pdf`;
+
     try {
-      await mailer.send({ to, subject: `IPDC daily GitHub report - ${pm.name} - ${dayKeyIST(new Date(untilMs))}`, text: `Attached is the consolidated daily GitHub activity report for ${pm.name}'s team (${data.repo}).\n\nActivity counts are evidence of GitHub activity, not a productivity score.`, attachments: [{ filename, content: pdf, contentType: 'application/pdf' }] });
-      await this.status(pm, 'sent');
+      const ch = await messages.channelFor('ch:daily-reports');
+      if (!ch) throw new Error('Daily reports channel (ch:daily-reports) is unavailable');
+      const reportEmbed = this.buildDailyReportEmbed({ pm, data, commits, pulls, branchesActive, summary, untilMs, sinceMs, dayKey });
+      const msg = await ch.send({
+        embeds: [reportEmbed],
+        files: [new AttachmentBuilder(pdf, { name: filename })],
+        allowedMentions: { parse: [] },
+      });
+      await store.set('reportDeliveries', `${dayKey}_${pm.id}`, {
+        pmId: pm.id,
+        dayKey,
+        untilMs,
+        channelId: ch.id || null,
+        messageId: msg?.id || null,
+        sentAt: Date.now(),
+      });
+      await this.status(pm, 'sent', null, { dayKey });
       return { pdf, sent: true };
     } catch (e) {
-      await this.status(pm, 'failed', e.message);
-      await this.ctx.queue.enqueue('report.retry', { pmId: pm.id, untilMs }, { delayMs: 10 * 60_000, dedupeKey: `${pm.id}_${untilMs}` });
-      return { pdf, sent: false };
+      await this.status(pm, 'failed', e.message, { dayKey });
+      if (!fromRetry) {
+        await queue.enqueue('report.retry', { pmId: pm.id, untilMs, dayKey }, { delayMs: 10 * 60_000, dedupeKey: `${pm.id}_${dayKey}` });
+      }
+      return { pdf, sent: false, error: e.message };
     }
   }
 
   register() {
-    this.ctx.queue.register('report.retry', async ({ pmId, untilMs }) => {
-      const pm = await this.ctx.state.getPm(pmId); if (!pm?.repo) return;
+    this.ctx.queue.register('report.retry', async ({ pmId, untilMs, dayKey }) => {
+      const jobDayKey = dayKey || (untilMs ? dayKeyIST(new Date(untilMs)) : null);
+      const todayKey = dayKeyIST(new Date());
+      if (!jobDayKey || jobDayKey !== todayKey) {
+        log.info(`retiring stale report.retry job for PM ${pmId} (${jobDayKey || 'unknown'})`);
+        return;
+      }
+      if (await this.hasDelivered(pmId, jobDayKey)) {
+        log.info(`report already delivered for PM ${pmId} on ${jobDayKey}; skipping retry`);
+        return;
+      }
+      const pm = await this.ctx.state.getPm(pmId);
+      if (!pm || pm.status === 'removed' || !pm.repo) return;
       const data = await this.ctx.activity.collectPm(pm);
-      const r = await this.runPm(pm, data, { untilMs });
-      if (!r.sent) throw new Error('report still not delivered');
+      if (!data?.ok) throw new Error(data?.error || 'GitHub data unavailable for daily report');
+      const r = await this.runPm(pm, data, { untilMs: untilMs || Date.now(), fromRetry: true });
+      if (!r.sent) throw new Error(r.error || 'report still not delivered');
     });
   }
 }

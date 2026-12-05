@@ -15,6 +15,14 @@ export function normalizePrivateKey(raw) {
   return k.replace(/\\n/g, '\n');
 }
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+
+export function normalizeGeminiModel(raw) {
+  const s = String(raw || '').trim().replace(/^models\//i, '');
+  return s || DEFAULT_GEMINI_MODEL;
+}
+
 const present = (v) => !!v && !PLACEHOLDER.test(v.trim());
 const list = (v) => (v ? v.split(',').map((s) => s.trim()).filter(Boolean) : []);
 const int = (v, d) => { const n = Number.parseInt(v, 10); return Number.isFinite(n) ? n : d; };
@@ -41,8 +49,8 @@ export function loadConfig(env = process.env, { strict = true } = {}) {
     },
     ai: {
       geminiKey: env.GEMINI_API_KEY, groqKey: env.GROQ_API_KEY,
-      geminiModel: env.GEMINI_MODEL || 'gemini-2.5-flash',
-      groqModel: env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      geminiModel: normalizeGeminiModel(env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL),
+      groqModel: String(env.GROQ_MODEL || DEFAULT_GROQ_MODEL).trim() || DEFAULT_GROQ_MODEL,
       timeoutMs: int(env.AI_TIMEOUT_MS, 8000),
     },
     github: {

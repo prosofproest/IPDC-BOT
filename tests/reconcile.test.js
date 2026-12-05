@@ -19,7 +19,7 @@ test('first run creates the full static structure with professional names', asyn
   const names = [...env.adapter.channels.values()].map((c) => c.name);
   for (const n of ['WELCOME', 'GENERAL', 'CHALLENGES', 'IPDC RESOURCES', 'IPDC SUPPORT', 'SUPPORT TICKETS', 'ADMIN CONTROL',
     'welcome', 'announcements', 'general', 'github-contributions', 'contribution-leaderboard', 'server-activity',
-    'support-center', 'admin-panel', 'server-monitoring', 'admin-approvals', 'admin-audit-logs',
+    'support-center', 'admin-panel', 'server-monitoring', 'admin-approvals', 'daily-reports', 'admin-audit-logs',
     'General Meeting', 'Open Discussion', 'Coding Room', 'Collaboration Room', 'Support Voice', 'Admin Meeting', 'PM Coordination']) {
     assert.ok(names.includes(n), `missing ${n}`);
   }
@@ -446,4 +446,31 @@ test('Step 5.14: Partial failure on first run safely recovers on subsequent run'
   assert.equal(res2.errors.length, 0);
   assert.ok(env.appliedRoles.length > 0);
   assert.equal(env.appliedRoles.at(-1).userId, '5014');
+});
+
+test('ch:daily-reports is provisioned under ADMIN CONTROL with IPDC GRID-only visibility', async () => {
+  const env = makeEnv();
+  const { pm } = await seed(env);
+  const res = await env.reconciler.run('daily-reports-check');
+  assert.equal(res.errors.length, 0);
+
+  const adminCatId = await env.reconciler.getObjectId('cat:admin');
+  const dailyReportsId = await env.reconciler.getObjectId('ch:daily-reports');
+  const auditLogsId = await env.reconciler.getObjectId('ch:admin-audit-logs');
+  assert.ok(adminCatId);
+  assert.ok(dailyReportsId);
+  assert.ok(auditLogsId);
+  assert.notEqual(dailyReportsId, auditLogsId, 'daily-reports and admin-audit-logs must be distinct channels');
+
+  const dailyCh = env.adapter.channels.get(dailyReportsId);
+  const auditCh = env.adapter.channels.get(auditLogsId);
+  assert.equal(dailyCh.name, 'daily-reports');
+  assert.equal(dailyCh.parentId, adminCatId);
+
+  // Exact same restricted overwrite subjects/permissions as ch:admin-audit-logs (IPDC GRID + bot only)
+  assert.ok(dailyCh.ow.get('guild1').deny & F.ViewChannel, 'everyone denied');
+  assert.ok(dailyCh.ow.get(env.cfg.roles.grid).allow & F.ViewChannel, 'IPDC GRID allowed');
+  assert.equal(dailyCh.ow.get(env.cfg.roles.admin), undefined, 'ADMIN role not granted access');
+  assert.equal(dailyCh.ow.get(pm.discordUserId), undefined, 'PM user not granted access');
+  assert.deepEqual([...dailyCh.ow.entries()], [...auditCh.ow.entries()]);
 });

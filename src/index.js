@@ -136,11 +136,14 @@ async function main() {
 
       if (!loadCodeOfConduct(cfg).configured) log.warn('Code of Conduct not configured: edit config/code-of-conduct.txt (onboarding will not proceed until then).');
       if (!github.enabled) log.warn('GitHub App/token not configured: monitoring, heatmaps and reports are inactive.');
-      if (!cfg.smtp.enabled) log.warn('SMTP not configured: daily PDF reports will not be emailed.');
 
       await ctx.panels.ensureAll();
       queue.start(); await queue.process();
-      scheduler.start(); await scheduler.catchUp();
+      scheduler.start();
+      const caughtUp = await scheduler.catchUp();
+      if (!caughtUp) {
+        ctx.monitoring.refreshAll({ scheduled: false }).catch((e) => log.warn('startup dashboard refresh failed', e));
+      }
       http = startHttp(ctx);
       health.record('startup', true, 'ready');
       log.info('IPDC bot ready');

@@ -152,6 +152,7 @@ export function buildStructure({ pms = [], teams = [], members = [], settings = 
   text('ch:admin-panel', 'admin-panel', 'cat:admin', gridOnly, { topic: 'Private bot Admin Panel (IPDC GRID).' });
   text('ch:server-monitoring', 'server-monitoring', 'cat:admin', gridOnly, { topic: 'Server-wide monitoring dashboard (IPDC GRID).' });
   text('ch:admin-approvals', 'admin-approvals', 'cat:admin', [HIDE, ov(A, STAFF), ov(G, STAFF), bot()], { topic: 'PM applications and cross-PM transfer approvals.' });
+  text('ch:daily-reports', 'daily-reports', 'cat:admin', gridOnly, { topic: 'Daily 9 PM IST PM team GitHub activity PDF reports (IPDC GRID only).' });
   text('ch:admin-audit-logs', 'admin-audit-logs', 'cat:admin', gridOnly, { topic: 'Bot, server configuration and workflow audit trail.' });
   voice('vc:admin-meeting', 'Admin Meeting', 'cat:admin', [HIDE, ov(G, VOICE), bot(true)]);
   voice('vc:pm-coordination', 'PM Coordination', 'cat:admin', [HIDE, ov(G, VOICE), bot(true)]);

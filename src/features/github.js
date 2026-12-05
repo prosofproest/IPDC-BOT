@@ -48,14 +48,21 @@ export function register(router, ctx) {
   });
 
   router.button('gh:browse', async (i, [p]) => {
+    const isEphemeral = Boolean(
+      typeof i.message?.flags?.has === 'function' ? i.message.flags.has(64) : (i.message?.flags & 64)
+    );
+    if (!i.deferred && !i.replied) {
+      if (isEphemeral) await i.deferUpdate();
+      else await i.deferReply({ flags: 64 });
+    }
     const page = Math.max(0, Number(p) || 0);
     const { cals, month } = await ctx.monitoring.loadStats();
     const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
     const payload = await ctx.monitoring.heatmapPayload(cals, members, { page, per: 8, ephemeral: true, month });
     delete payload.hashExtra;
-    if (i.message?.flags?.has?.(64)) return i.update({ ...payload, attachments: [] });
-    await i.deferReply({ flags: 64 });
-    return i.editReply(payload);
+    const res = await i.editReply(isEphemeral ? { ...payload, attachments: [] } : payload);
+    i.replied = true;
+    return res;
   });
 
   // ---- slash command: /ipdc ----

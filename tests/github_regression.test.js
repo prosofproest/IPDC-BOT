@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Monitoring, monthKeyIST, monthsBetween } from '../src/github/monitoring.js';
+import { Scheduler } from '../src/scheduler.js';
 import { GitHubClient } from '../src/github/client.js';
 import { Activity } from '../src/github/activity.js';
 import { monthGridDays, renderHeatmaps } from '../src/github/render.js';
@@ -1900,4 +1901,328 @@ test('Monitoring: clamps current-month query end to now, excludes future IST dat
   }]]);
   const cleanPayloads = await monitoring.monthlyHeatmapPayloads('2026-12', cleanOnly, members, { completed: false, now });
   assert.equal(Buffer.compare(payloads[0].files[0].attachment, cleanPayloads[0].files[0].attachment), 0, 'rendered PNG excludes future dates beyond todayIST');
+});
+
+test('Monitoring: monthly page reduction retires overflow messages and Messages recovers tagged messages beyond 50 history entries', async () => {
+  const store = new MemoryStore();
+  const state = new State(store);
+  const audit = new Audit(store);
+
+  const orderedMsgs = [];
+  const deletedIds = [];
+  let nextId = 1;
+
+  const makeMsgObj = (id, payload) => {
+    const rec = {
+      id,
+      author: { id: 'bot_user' },
+      embeds: payload.embeds || [],
+      files: payload.files || [],
+      components: payload.components || [],
+    };
+    rec.edit = async (p) => { Object.assign(rec, p); return rec; };
+    rec.delete = async () => {
+      deletedIds.push(id);
+      const idx = orderedMsgs.findIndex((x) => x.id === id);
+      if (idx !== -1) orderedMsgs.splice(idx, 1);
+    };
+    return rec;
+  };
+
+  const mockChannel = {
+    id: 'ch_heatmaps_id',
+    send: async (payload) => {
+      const m = makeMsgObj(`msg_${String(nextId++).padStart(4, '0')}`, payload);
+      orderedMsgs.push(m);
+      return m;
+    },
+    messages: {
+      fetch: async (arg) => {
+        if (typeof arg === 'string') {
+          const found = orderedMsgs.find((m) => m.id === arg);
+          if (!found) { const e = new Error('Unknown Message'); e.code = 10008; throw e; }
+          return found;
+        }
+        const limit = arg?.limit ?? 50;
+        const newestFirst = [...orderedMsgs].reverse();
+        const startIdx = arg?.before ? newestFirst.findIndex((m) => m.id === arg.before) + 1 : 0;
+        const slice = newestFirst.slice(startIdx, startIdx + limit);
+        slice.last = () => slice[slice.length - 1];
+        Object.defineProperty(slice, 'size', { value: slice.length, configurable: true });
+        return slice;
+      },
+    },
+  };
+
+  const mockGuild = {
+    channels: { fetch: async (id) => (id === 'ch_heatmaps_id' ? mockChannel : null) },
+    members: { cache: new Map(), fetch: async () => {} },
+  };
+  const mockClient = { user: { id: 'bot_user' }, guilds: { cache: { get: () => mockGuild } } };
+  const messages = new Messages({
+    client: mockClient,
+    store,
+    cfg: { discord: { guildId: 'g1' } },
+    reconciler: { getObjectId: async (k) => (k === 'ch:github-contributions' ? 'ch_heatmaps_id' : null) },
+  });
+
+  await state.saveSettings({ maxHeatmapMembersInline: 1 });
+  for (let i = 1; i <= 11; i++) {
+    const uid = `u_${String(i).padStart(2, '0')}`;
+    mockGuild.members.cache.set(uid, { displayName: `Dev ${i}` });
+    await state.saveMember(uid, { id: uid, status: 'approved', github: { username: `dev_${i}` } });
+  }
+
+  const monitoring = new Monitoring({
+    store, state, audit, client: mockClient, messages,
+    cfg: { discord: { guildId: 'g1' }, github: { enabled: false } },
+    github: { enabled: false, contributionCalendar: async (_, from) => ({ total: 1, days: [{ date: `${from.slice(0, 7)}-01`, count: 1 }] }) },
+    health: { record: () => {}, snapshot: () => 'ok' },
+    ai: { summarizeActivity: async () => ({ text: null }) },
+    activity: { collectAll: async () => [] },
+    reports: { runAll: async () => {} },
+  });
+
+  const dec5 = new Date('2026-12-05T10:00:00Z');
+  const members11 = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const m1 = await monitoring.syncMonthlyCalendars(members11, { now: dec5, startMonth: '2026-12' });
+  await monitoring.publish([], new Map(), { monthlyData: m1, now: dec5 });
+
+  const regP2 = await store.get('registry', 'msg:dash:heatmap:2026-12:p2');
+  assert.ok(regP2?.messageId, '2026-12 overflow page p2 created');
+
+  // Reduce active linked members from 11 to 5 (now fits in 1 page <= 10 embeds) before finalization
+  for (let i = 6; i <= 11; i++) {
+    await state.saveMember(`u_${String(i).padStart(2, '0')}`, { status: 'unassigned', github: null });
+  }
+  const members5 = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const m2 = await monitoring.syncMonthlyCalendars(members5, { now: dec5, startMonth: '2026-12' });
+  await monitoring.publish([], new Map(), { monthlyData: m2, now: dec5 });
+
+  assert.equal(deletedIds.includes(regP2.messageId), true, 'obsolete :p2 message deleted from Discord');
+  assert.equal(await store.get('registry', 'msg:dash:heatmap:2026-12:p2'), null, 'obsolete :p2 registry entry removed');
+
+  // Push 130 newer unrelated messages into the channel, then wipe registry for dash:heatmap & dash:heatmap:2026-12
+  const origOverviewId = (await store.get('registry', 'msg:dash:heatmap')).messageId;
+  const origDecId = (await store.get('registry', 'msg:dash:heatmap:2026-12')).messageId;
+  for (let k = 0; k < 130; k++) {
+    await mockChannel.send({ embeds: [{ footer: { text: `other-note-${k}` } }] });
+  }
+  await store.delete('registry', 'msg:dash:heatmap');
+  await store.delete('registry', 'msg:dash:heatmap:2026-12');
+
+  const m3 = await monitoring.syncMonthlyCalendars(members5, { now: dec5, startMonth: '2026-12' });
+  await monitoring.publish([], new Map(), { monthlyData: m3, now: dec5 });
+
+  assert.equal((await store.get('registry', 'msg:dash:heatmap')).messageId, origOverviewId, 'exact overview tag adopted beyond 50 messages without matching 2026-12');
+  assert.equal((await store.get('registry', 'msg:dash:heatmap:2026-12')).messageId, origDecId, '2026-12 message adopted beyond 130 newer messages');
+});
+
+test('monitoring: leaderboardPayloads handles empty snapshots without fallback and enforces Discord embed/message limits for large teams', () => {
+  const { monitoring } = setupMonitoringEnv();
+
+  // 1. PMs exist, snaps empty -> must render TEAM CONTRIBUTION LEADERBOARD, NEVER server-wide cals totals
+  const twoPms = [
+    { id: 'pm_1', name: 'Alpha', discordUserId: 'pm_u1', repo: { owner: 'org', name: 'alpha' } },
+    { id: 'pm_2', name: 'Beta', discordUserId: 'pm_u2', repo: null },
+  ];
+  const emptySnapsPayload = monitoring.leaderboardPayload(
+    new Map([['u1', { counts: new Map([[dayKeyIST(new Date()), 99]]) }]]),
+    [{ id: 'u1', pmId: 'pm_1', github: { username: 'alice' } }],
+    new Map([['u1', 'Alice']]),
+    30,
+    { pms: twoPms, snaps: [] }
+  );
+  assert.match(emptySnapsPayload.embeds[0].data.title, /^TEAM CONTRIBUTION LEADERBOARD/);
+  assert.doesNotMatch(JSON.stringify(emptySnapsPayload.embeds[0].data), /99/);
+  assert.match(emptySnapsPayload.embeds[0].data.fields[0].value, /Repository activity not collected yet/);
+  assert.match(emptySnapsPayload.embeds[0].data.fields[1].value, /Repository not configured/);
+
+  // 2. Large scale: 28 PMs, with PM #1 having 22 members (exceeds 1024-char single field & 25 fields total)
+  const manyPms = [];
+  const manyMembers = [];
+  const manyNames = new Map();
+  const manySnaps = [];
+  for (let p = 1; p <= 28; p++) {
+    const pmId = `pm_${p}`;
+    manyPms.push({ id: pmId, name: `Project Manager Team ${p}`, discordUserId: `pm_user_${p}`, repo: { owner: 'ipdc-org', name: `project-repository-${p}` } });
+    const count = p === 1 ? 22 : 3;
+    const commits = [];
+    for (let m = 1; m <= count; m++) {
+      const uid = `u_${p}_${m}`;
+      manyMembers.push({ id: uid, pmId, github: { username: `dev_${p}_${m}` } });
+      manyNames.set(uid, `Developer Full Name ${p}-${m}`);
+      commits.push({ userId: uid, date: new Date().toISOString() });
+    }
+    manySnaps.push({ pmId, ok: true, commits });
+  }
+
+  const pages = monitoring.leaderboardPayloads(new Map(), manyMembers, manyNames, 30, { pms: manyPms, snaps: manySnaps });
+  assert.ok(pages.length >= 2, 'large PM/member list splits cleanly across multiple Discord messages');
+
+  const allText = pages.map((pg) => JSON.stringify(pg.embeds.map((e) => e.toJSON()))).join('\n');
+  for (const p of manyPms) {
+    assert.ok(allText.includes(p.name), `PM ${p.name} must not be silently dropped`);
+  }
+  for (let m = 1; m <= 22; m++) {
+    assert.ok(allText.includes(`Developer Full Name 1-${m}`), `Large team member 1-${m} must not be dropped`);
+  }
+
+  for (const pg of pages) {
+    assert.ok(pg.embeds.length <= 10);
+    let msgTotalChars = 0;
+    for (const emb of pg.embeds) {
+      const d = emb.toJSON();
+      assert.ok((d.fields || []).length <= 25, 'embed <= 25 fields');
+      let embChars = (d.title?.length || 0) + (d.description?.length || 0) + (d.footer?.text?.length || 0);
+      for (const f of d.fields || []) {
+        assert.ok(f.name.length <= 256, `field.name <= 256 (got ${f.name.length})`);
+        assert.ok(f.value.length <= 1024, `field.value <= 1024 (got ${f.value.length})`);
+        embChars += f.name.length + f.value.length;
+      }
+      assert.ok(embChars < 6000, `embed chars < 6000 (got ${embChars})`);
+      msgTotalChars += embChars;
+    }
+    assert.ok(msgTotalChars < 6000, `message total embed chars < 6000 (got ${msgTotalChars})`);
+  }
+});
+
+test('monitoring: unscheduled dashboard refresh updates dashboards without running reports/alerts or blocking catchUp, and upgrades overlapping scheduled run', async () => {
+  const { monitoring, ctx, store, state, sentMessages } = setupMonitoringEnv();
+  ctx.messages.ensure = async (key, _chKey, payload) => {
+    sentMessages.set(key, payload);
+    return { id: key };
+  };
+  const pm = await state.createPm({ name: 'Alpha', discordUserId: 'pm_1' });
+  await state.updatePm(pm.id, { repo: { owner: 'org', name: 'alpha' } });
+  await state.saveMember('u1', { id: 'u1', pmId: pm.id, status: 'approved', github: { username: 'alice_gh' } });
+
+  let reportRuns = 0;
+  ctx.monitoring = monitoring;
+  ctx.health = { record: () => {}, snapshot: () => 'ok' };
+  ctx.ai = { summarizeActivity: async () => ({ text: null }) };
+  ctx.github = { enabled: true, contributionCalendar: async () => ({ total: 4, days: [{ date: `${monthKeyIST()}-01`, count: 4 }] }) };
+  ctx.activity = {
+    collectAll: async () => [{
+      pmId: pm.id,
+      pmName: pm.name,
+      ok: true,
+      repo: 'org/alpha',
+      commits: [{ sha: 'abc1234567', message: 'feat: test commit', url: 'https://github.com/org/alpha/commit/abc1234567', userId: 'u1', date: new Date().toISOString(), branches: ['main'] }],
+      pulls: [],
+      branches: [{ name: 'main' }],
+    }],
+    snapshot: new Map(),
+  };
+  ctx.reports = { runAll: async () => { reportRuns++; } };
+
+  // 1. Unscheduled deploy refresh must update dashboards without marking jobs/daily or running reports
+  await monitoring.refreshAll({ scheduled: false });
+  assert.equal(reportRuns, 0, 'unscheduled refresh must not run daily reports');
+  assert.equal(await store.get('jobs', 'daily'), null, 'unscheduled refresh must not set jobs/daily.lastRunAt');
+  assert.ok(sentMessages.has('dash:leaderboard'), 'leaderboard updated on unscheduled refresh');
+
+  const scheduler = new Scheduler(ctx);
+  assert.equal(await scheduler.catchUp(), true, 'catchUp still runs missed scheduled job after unscheduled refresh');
+  await monitoring.running;
+  assert.equal(reportRuns, 1, 'catchUp ran scheduled daily reports');
+  assert.ok((await store.get('jobs', 'daily'))?.lastRunAt, 'scheduled run persisted jobs/daily');
+
+  // 2. Overlapping scheduled refresh queued when unscheduled refresh is already in flight
+  let resolveSlow;
+  const slowGate = new Promise((r) => { resolveSlow = r; });
+  ctx.activity.collectAll = async () => {
+    await slowGate;
+    return [{ pmId: pm.id, pmName: pm.name, ok: true, repo: 'org/alpha', commits: [], pulls: [], branches: [] }];
+  };
+  const pUnsched = monitoring.refreshAll({ scheduled: false });
+  const pSched = monitoring.refreshAll({ scheduled: true });
+  resolveSlow();
+  await pUnsched;
+  await pSched;
+  if (monitoring.running) await monitoring.running;
+  assert.equal(reportRuns, 2, '9 PM scheduled run was not dropped by an in-flight unscheduled refresh');
+});
+
+test('gh:browse: real Router dispatch acknowledges before slow Firestore/member ops, paginates without double-ack, and handles post-defer errors safely', async () => {
+  const { monitoring, ctx, store, state } = setupMonitoringEnv();
+  await state.saveMember('u1', { id: 'u1', status: 'approved', github: { username: 'alice_gh' } });
+  await monitoring.saveStats(new Map([['u1', { username: 'alice_gh', source: 'github', total: 5, counts: new Map([[`${monthKeyIST()}-01`, 5]]) }]]), { month: monthKeyIST() });
+
+  const timeline = [];
+  let shouldThrow = false;
+  const slowMonitoring = Object.create(monitoring);
+  slowMonitoring.loadStats = async () => {
+    timeline.push('loadStats:start');
+    await new Promise((r) => setTimeout(r, 40));
+    if (shouldThrow) throw new Error('Firestore timeout');
+    timeline.push('loadStats:end');
+    return monitoring.loadStats();
+  };
+
+  const router = new Router();
+  router.ctx = { ...ctx, monitoring: slowMonitoring };
+  registerGithub(router, router.ctx);
+
+  const makeInteraction = (customId, { ephemeral = false } = {}) => {
+    const acks = [];
+    return {
+      customId,
+      user: { id: 'u1' },
+      deferred: false,
+      replied: false,
+      message: ephemeral ? { flags: { has: (f) => f === 64 } } : { flags: { has: () => false } },
+      acks,
+      isButton: () => true,
+      isChatInputCommand: () => false,
+      isAnySelectMenu: () => false,
+      isModalSubmit: () => false,
+      deferReply: async (opts) => {
+        if (acks.length) throw new Error('InteractionAlreadyReplied');
+        timeline.push('deferReply');
+        acks.push({ op: 'deferReply', opts });
+        thisDeferred(opts);
+      },
+      deferUpdate: async () => {
+        if (acks.length) throw new Error('InteractionAlreadyReplied');
+        timeline.push('deferUpdate');
+        acks.push({ op: 'deferUpdate' });
+        iObj.deferred = true;
+      },
+      update: async () => { throw new Error('update must not be called instead of deferUpdate+editReply'); },
+      reply: async () => { throw new Error('reply must not be called when deferred'); },
+      followUp: async (p) => { acks.push({ op: 'followUp', p }); return { id: 'fu' }; },
+      editReply: async (p) => {
+        if (!iObj.deferred) throw new Error('InteractionNotReplied');
+        timeline.push('editReply');
+        acks.push({ op: 'editReply', p });
+        return { id: 'ed' };
+      },
+    };
+    function thisDeferred() { iObj.deferred = true; }
+  };
+  let iObj;
+
+  // 1. Initial channel click: deferReply BEFORE loadStats, editReply once
+  iObj = makeInteraction('gh:browse:0', { ephemeral: false });
+  await router.dispatch(iObj);
+  assert.deepEqual(timeline.slice(0, 4), ['deferReply', 'loadStats:start', 'loadStats:end', 'editReply']);
+  assert.deepEqual(iObj.acks.map((a) => a.op), ['deferReply', 'editReply']);
+  assert.equal(iObj.acks[0].opts.flags, 64);
+
+  // 2. Ephemeral pagination click: deferUpdate BEFORE loadStats, editReply with attachments: []
+  timeline.length = 0;
+  iObj = makeInteraction('gh:browse:1', { ephemeral: true });
+  await router.dispatch(iObj);
+  assert.deepEqual(timeline, ['deferUpdate', 'loadStats:start', 'loadStats:end', 'editReply']);
+  assert.deepEqual(iObj.acks.map((a) => a.op), ['deferUpdate', 'editReply']);
+  assert.deepEqual(iObj.acks[1].p.attachments, []);
+
+  // 3. Error after deferReply -> Router error handler uses editReply once without double-ack
+  timeline.length = 0;
+  shouldThrow = true;
+  iObj = makeInteraction('gh:browse:0', { ephemeral: false });
+  await router.dispatch(iObj);
+  assert.deepEqual(iObj.acks.map((a) => a.op), ['deferReply', 'editReply']);
+  assert.match(iObj.acks[1].p.content, /Something went wrong/);
 });

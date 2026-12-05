@@ -82,7 +82,15 @@ function mergeMonthlyCals(monthlyData) {
 }
 
 export class Monitoring {
-  constructor(ctx) { this.ctx = ctx; this.running = null; this.debounce = new Map(); this.lastRun = null; this.reportStatus = new Map(); }
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.running = null;
+    this._runningScheduled = false;
+    this._pendingScheduled = false;
+    this.debounce = new Map();
+    this.lastRun = null;
+    this.reportStatus = new Map();
+  }
   get c() { return this.ctx; }
 
   // ------------------------------------------------------------------ data
@@ -380,70 +388,143 @@ export class Monitoring {
     return messagesOut;
   }
 
-  leaderboardPayload(cals, members, names, days, { pms = [], snaps = [] } = {}) {
+  leaderboardPayloads(cals, members, names, days, { pms = [], snaps = [] } = {}) {
     const cut = dayKeyIST(new Date(Date.now() - days * DAY));
 
-    // If PMs and repo snapshots are provided, render team-specific leaderboards with PM identity
-    if (pms.length > 0 && snaps.length > 0) {
-      const pmSections = [];
+    // When at least one PM exists, always render the PM-grouped team leaderboard (never server-wide profile totals).
+    if (pms.length > 0) {
+      const fields = [];
       for (const pm of pms) {
         const snap = snaps.find((s) => s.pmId === pm.id);
         const repoStr = pm.repo ? `[${pm.repo.owner}/${pm.repo.name}](https://github.com/${pm.repo.owner}/${pm.repo.name})` : '*(Repository not configured)*';
         const teamMembers = members.filter((m) => m.pmId === pm.id);
+        const heading = truncate(pm.discordUserId ? `📁 Team ${pm.name} (PM: <@${pm.discordUserId}>)` : `📁 Team ${pm.name}`, 256);
+        const contHeading = truncate(`📁 Team ${pm.name} (cont.)`, 256);
 
-        if (!snap?.ok || !pm.repo) {
-          const reason = !pm.repo ? 'Repository not configured.' : (snap?.error || 'Activity unavailable.');
-          pmSections.push({
-            name: `📁 Team ${pm.name}`,
-            value: `Repository: ${repoStr}\n*${reason}*`,
+        let lines;
+        if (!pm.repo || !snap?.ok) {
+          const reason = !pm.repo ? 'Repository not configured.' : (snap?.error || 'Repository activity not collected yet.');
+          lines = [`Repository: ${repoStr}`, `*${reason}*`];
+        } else {
+          // Calculate member commits to this PM repository within the specified window
+          const memberCounts = new Map();
+          for (const m of teamMembers) memberCounts.set(m.id, 0);
+
+          for (const c of (snap.commits || [])) {
+            if (!c.userId) continue;
+            const cDate = dayKeyIST(new Date(c.date));
+            if (cDate >= cut) {
+              memberCounts.set(c.userId, (memberCounts.get(c.userId) || 0) + 1);
+            }
+          }
+
+          const rankedTeam = teamMembers
+            .map((m) => ({ m, count: memberCounts.get(m.id) || 0 }))
+            .sort((a, b) => b.count - a.count);
+
+          const maxCount = rankedTeam[0]?.count || 0;
+          const memberLines = rankedTeam.map((r, i) => {
+            const name = names.get(r.m.id) || `<@${r.m.id}>`;
+            return truncate(`**${i + 1}.** ${name} (<@${r.m.id}>) — ${r.count} commit${r.count === 1 ? '' : 's'} \`${bar(r.count, maxCount, 8)}\``, 1024);
           });
-          continue;
+          lines = [`Repository: ${repoStr}`, ...(memberLines.length ? memberLines : ['No registered team members yet.'])];
         }
 
-        // Calculate member commits to this PM repository within the specified window
-        const memberCounts = new Map();
-        for (const m of teamMembers) memberCounts.set(m.id, 0);
-
-        for (const c of (snap.commits || [])) {
-          if (!c.userId) continue;
-          const cDate = dayKeyIST(new Date(c.date));
-          if (cDate >= cut) {
-            memberCounts.set(c.userId, (memberCounts.get(c.userId) || 0) + 1);
+        // Split PM section across continuation fields to stay strictly within Discord's 1024-char field value limit.
+        let partIdx = 0;
+        let curVal = '';
+        for (const rawLine of lines) {
+          const line = truncate(rawLine, 1024);
+          const next = curVal ? `${curVal}\n${line}` : line;
+          if (next.length > 1024) {
+            if (curVal) {
+              fields.push({ name: partIdx === 0 ? heading : contHeading, value: curVal });
+              partIdx++;
+            }
+            curVal = line;
+          } else {
+            curVal = next;
           }
         }
-
-        const rankedTeam = teamMembers
-          .map((m) => ({ m, count: memberCounts.get(m.id) || 0 }))
-          .sort((a, b) => b.count - a.count);
-
-        const maxCount = rankedTeam[0]?.count || 0;
-        const lines = rankedTeam.map((r, i) => {
-          const name = names.get(r.m.id) || `<@${r.m.id}>`;
-          return `**${i + 1}.** ${name} (<@${r.m.id}>) — ${r.count} commit${r.count === 1 ? '' : 's'} \`${bar(r.count, maxCount, 8)}\``;
-        });
-
-        pmSections.push({
-          name: `📁 Team ${pm.name} (PM: <@${pm.discordUserId}>)`,
-          value: `Repository: ${repoStr}\n` + (lines.length ? lines.join('\n') : 'No registered team members yet.'),
-        });
+        if (curVal) {
+          fields.push({ name: partIdx === 0 ? heading : contHeading, value: curVal });
+        }
       }
 
-      const e = embed({
-        title: `TEAM CONTRIBUTION LEADERBOARD — LAST ${days} DAYS`,
-        color: BRAND.accent,
-        description: `Team repository contributions over the last ${days} days.\nUpdated ${fmtIST(Date.now())}`,
-        fields: pmSections.slice(0, 25),
-        footer: NOTE,
-      });
-      return { embeds: [e], allowedMentions: { parse: [] } };
+      // Pack fields into embeds (<= 25 fields, safely < 6000 chars total per embed & per Discord message).
+      const EMBED_CHAR_BUDGET = 5400;
+      const baseTitle = `TEAM CONTRIBUTION LEADERBOARD — LAST ${days} DAYS`;
+      const contTitle = `${baseTitle} (cont.)`;
+      const baseDesc = truncate(`Team repository contributions over the last ${days} days.\nUpdated ${fmtIST(Date.now())}`, 4096);
+      const contDesc = 'Continued from previous section.';
+
+      const embedsOut = [];
+      let curFields = [];
+      let isFirstEmbed = true;
+      const makeTitle = (first) => truncate(first ? baseTitle : contTitle, 256);
+      const makeDesc = (first) => (first ? baseDesc : contDesc);
+      let curChars = makeTitle(true).length + makeDesc(true).length + NOTE.length;
+
+      for (const f of fields) {
+        const fChars = f.name.length + f.value.length;
+        if (curFields.length >= 25 || (curFields.length > 0 && curChars + fChars > EMBED_CHAR_BUDGET)) {
+          embedsOut.push(embed({
+            title: makeTitle(isFirstEmbed),
+            color: BRAND.accent,
+            description: makeDesc(isFirstEmbed),
+            fields: curFields,
+            footer: NOTE,
+          }));
+          isFirstEmbed = false;
+          curFields = [];
+          curChars = makeTitle(false).length + makeDesc(false).length + NOTE.length;
+        }
+        curFields.push(f);
+        curChars += fChars;
+      }
+      if (curFields.length > 0 || embedsOut.length === 0) {
+        embedsOut.push(embed({
+          title: makeTitle(isFirstEmbed),
+          color: BRAND.accent,
+          description: makeDesc(isFirstEmbed),
+          fields: curFields,
+          footer: NOTE,
+        }));
+      }
+
+      // Group embeds into Discord messages (<= 10 embeds & <= 5400 total chars across all embeds per message).
+      const embedSize = (e) => {
+        const d = e.toJSON ? e.toJSON() : e;
+        return (d.title?.length || 0) + (d.description?.length || 0) + (d.footer?.text?.length || 0)
+          + (d.fields || []).reduce((sum, fl) => sum + fl.name.length + fl.value.length, 0);
+      };
+      const messagesOut = [];
+      let msgEmbeds = [];
+      let msgChars = 0;
+      for (const e of embedsOut) {
+        const sz = embedSize(e);
+        if (msgEmbeds.length >= 10 || (msgEmbeds.length > 0 && msgChars + sz > EMBED_CHAR_BUDGET)) {
+          messagesOut.push({ embeds: msgEmbeds, allowedMentions: { parse: [] } });
+          msgEmbeds = [];
+          msgChars = 0;
+        }
+        msgEmbeds.push(e);
+        msgChars += sz;
+      }
+      if (msgEmbeds.length) messagesOut.push({ embeds: msgEmbeds, allowedMentions: { parse: [] } });
+      return messagesOut;
     }
 
-    // Default / fallback server-wide ranking
+    // Only when no PMs exist: server-wide fallback ranking
     const ranked = members.filter((m) => cals.has(m.id)).map((m) => ({ m, n: this.windowTotal(cals.get(m.id), days), src: cals.get(m.id).source }))
       .sort((a, b) => b.n - a.n).slice(0, 15);
     const max = ranked[0]?.n || 0;
     const lines = ranked.map((r, i) => `**${i + 1}.** <@${r.m.id}> — ${r.n} \`${bar(r.n, max, 10)}\``);
-    return { embeds: [embed({ title: `CONTRIBUTION LEADERBOARD — LAST ${days} DAYS`, color: BRAND.accent, description: truncate(lines.join('\n') || 'No linked GitHub activity yet.', 3800) + `\n\nUpdated ${fmtIST(Date.now())}`, footer: NOTE })], allowedMentions: { parse: [] } };
+    return [{ embeds: [embed({ title: `CONTRIBUTION LEADERBOARD — LAST ${days} DAYS`, color: BRAND.accent, description: truncate(lines.join('\n') || 'No linked GitHub activity yet.', 3800) + `\n\nUpdated ${fmtIST(Date.now())}`, footer: NOTE })], allowedMentions: { parse: [] } }];
+  }
+
+  leaderboardPayload(cals, members, names, days, opts = {}) {
+    return this.leaderboardPayloads(cals, members, names, days, opts)[0];
   }
 
   async serverActivityPayload(snaps, aiLine) {
@@ -543,12 +624,15 @@ export class Monitoring {
           const allowRefresh = !mData.publishedFinal || !reg;
           await messages.ensure(msgKey, 'ch:github-contributions', payloads[p], { refresh: allowRefresh });
         }
+        if (!mData.publishedFinal && typeof messages.retireOverflow === 'function') {
+          await messages.retireOverflow(`dash:heatmap:${mData.month}`, payloads.length, 'ch:github-contributions');
+        }
         if (mData.completed && !mData.publishedFinal) {
           await this.markMonthPublishedFinal(mData.month);
           mData.publishedFinal = true;
         }
       }
-      await messages.ensure('dash:leaderboard', 'ch:contribution-leaderboard', this.leaderboardPayload(cals, members, names, s.leaderboardDays, { pms: pmsAll, snaps }));
+      await this._publishLeaderboard(cals, members, names, s.leaderboardDays, pmsAll, snaps);
     }
     const ai = snaps.length ? await this.aiLine('server', { ok: true, repo: 'all PM repositories', commits: snaps.flatMap((d) => (d.ok ? d.commits : [])), pulls: snaps.flatMap((d) => (d.ok ? d.pulls : [])) }) : null;
     await messages.ensure('dash:server-activity', 'ch:server-activity', await this.serverActivityPayload(snaps, ai));
@@ -569,8 +653,20 @@ export class Monitoring {
 
   // ------------------------------------------------------------------ orchestration
   async refreshAll({ scheduled = false } = {}) {
-    if (this.running) return this.running;
-    this.running = this._refreshAll(scheduled).finally(() => { this.running = null; });
+    if (this.running) {
+      if (scheduled && !this._runningScheduled) this._pendingScheduled = true;
+      return this.running;
+    }
+    this._runningScheduled = scheduled;
+    this.running = this._refreshAll(scheduled).finally(() => {
+      const followUp = this._pendingScheduled;
+      this._pendingScheduled = false;
+      this._runningScheduled = false;
+      this.running = null;
+      if (followUp) {
+        this.refreshAll({ scheduled: true }).catch((e) => log.error('deferred scheduled refresh failed', e));
+      }
+    });
     return this.running;
   }
 
@@ -584,11 +680,26 @@ export class Monitoring {
       const monthlyData = await this.syncMonthlyCalendars(members, { now });
       const cals = mergeMonthlyCals(monthlyData);
       await this.publish(snaps, cals, { monthlyData, now });
-      if (scheduled) { await this.inactivityAlerts(snaps, cals, s); await this.c.reports.runAll(snaps); }
-      await store.set('jobs', 'daily', { lastRunAt: Date.now(), scheduled, ms: Date.now() - t0 });
+      if (scheduled) {
+        await this.inactivityAlerts(snaps, cals, s);
+        await this.c.reports.runAll(snaps);
+        await store.set('jobs', 'daily', { lastRunAt: Date.now(), scheduled: true, ms: Date.now() - t0 });
+      }
       this.lastRun = Date.now(); this.c.health.record('job:refresh', true, `${Math.round((Date.now() - t0) / 1000)}s`);
-      log.info(`refresh complete in ${Date.now() - t0}ms (${snaps.length} PMs, ${members.length} members)`);
+      log.info(`refresh complete (${scheduled ? 'scheduled' : 'dashboard'}) in ${Date.now() - t0}ms (${snaps.length} PMs, ${members.length} members)`);
     } catch (e) { this.c.health.record('job:refresh', false, e.message); log.error('refresh failed', e); throw e; }
+  }
+
+  async _publishLeaderboard(cals, members, names, days, pms, snaps) {
+    const { messages } = this.c;
+    const lbPayloads = this.leaderboardPayloads(cals, members, names, days, { pms, snaps });
+    for (let p = 0; p < lbPayloads.length; p++) {
+      const lbKey = p === 0 ? 'dash:leaderboard' : `dash:leaderboard:p${p + 1}`;
+      await messages.ensure(lbKey, 'ch:contribution-leaderboard', lbPayloads[p]);
+    }
+    if (typeof messages.retireOverflow === 'function') {
+      await messages.retireOverflow('dash:leaderboard', lbPayloads.length, 'ch:contribution-leaderboard');
+    }
   }
 
   async refreshPm(pmId) {
@@ -597,6 +708,13 @@ export class Monitoring {
     const { cals } = await this.loadStats();
     const snaps = [...this.c.activity.snapshot.values()];
     await this.publish(snaps, cals, { pmIds: [pmId] });
+    const pmsAll = await this.c.state.pms();
+    if (pmsAll.length > 0 && pmsAll.every((p) => snaps.some((x) => x.pmId === p.id))) {
+      const members = (await this.c.state.members()).filter((m) => m.github?.username && m.status === 'approved');
+      const s = await this.c.state.settings();
+      const names = await this.names(members.map((m) => m.id));
+      await this._publishLeaderboard(cals, members, names, s.leaderboardDays, pmsAll, snaps);
+    }
     return d;
   }
 
