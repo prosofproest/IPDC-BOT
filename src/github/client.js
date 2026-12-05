@@ -152,26 +152,54 @@ export class GitHubClient {
     });
   }
 
-  /** Public contribution calendar for a user (GraphQL, with fallback to public profile scraping). Returns { total, days:[{date,count}] }. */
+  /** Public contribution calendar for a user (GraphQL when authenticated, with public profile HTML fallback). Returns { total, days:[{date,count}] }. */
   async contributionCalendar(username, from, to) {
-    return this._cached(`cal:${username}:${from}`, 5 * 60_000, async () => {
-      // 1. Try GraphQL if available
-      try {
-        const q = `query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){contributionsCollection(from:$from,to:$to){contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}}}}`;
-        const res = await this._call(() => this.octokit.graphql(q, { login: username, from, to }));
-        const cal = res.user?.contributionsCollection?.contributionCalendar;
-        if (cal?.weeks) {
-          const days = cal.weeks.flatMap((w) => w.contributionDays.map((d) => ({ date: d.date, count: d.contributionCount })));
-          return { total: cal.totalContributions, days };
+    const fromDate = from ? String(from).slice(0, 10) : null;
+    const toDate = to ? String(to).slice(0, 10) : null;
+    if (fromDate && !/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+      throw new Error(`Invalid contribution calendar start date: ${from}`);
+    }
+    if (toDate && !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      throw new Error(`Invalid contribution calendar end date: ${to}`);
+    }
+    if (fromDate && toDate) {
+      if (fromDate.slice(0, 4) !== toDate.slice(0, 4)) {
+        throw new Error(`Cross-year contribution calendar queries are not supported (${fromDate} to ${toDate}); query each calendar year or month independently.`);
+      }
+      if (fromDate > toDate) {
+        throw new Error(`Invalid contribution calendar range (${fromDate} > ${toDate})`);
+      }
+    }
+
+    return this._cached(`cal:${username}:${from || ''}:${to || ''}`, 5 * 60_000, async () => {
+      // 1. Try GraphQL when credentials are configured
+      if (this.enabled) {
+        try {
+          const q = `query($login:String!,$from:DateTime!,$to:DateTime!){user(login:$login){contributionsCollection(from:$from,to:$to){contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}}}}`;
+          const res = await this._call(() => this.octokit.graphql(q, { login: username, from, to }));
+          const cal = res.user?.contributionsCollection?.contributionCalendar;
+          if (cal?.weeks) {
+            const allDays = cal.weeks.flatMap((w) => w.contributionDays.map((d) => ({ date: d.date, count: d.contributionCount })));
+            const days = allDays
+              .filter((d) => (!fromDate || d.date >= fromDate) && (!toDate || d.date <= toDate))
+              .sort((a, b) => a.date.localeCompare(b.date));
+            const total = (fromDate || toDate) ? days.reduce((sum, d) => sum + d.count, 0) : cal.totalContributions;
+            return { total, days };
+          }
+        } catch (err) {
+          log.debug(`GraphQL calendar lookup failed for ${username} (${err.message}), attempting public profile fallback`);
         }
-      } catch (err) {
-        log.debug(`GraphQL calendar lookup failed for ${username} (${err.message}), attempting public profile fallback`);
       }
 
-      // 2. Fallback to public GitHub profile contributions HTML
+      // 2. Fallback to public GitHub profile contributions HTML (works even without GitHub credentials)
       try {
-        const res = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions`, {
+        const params = new URLSearchParams();
+        if (fromDate) params.set('from', fromDate);
+        if (toDate) params.set('to', toDate);
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const res = await fetch(`https://github.com/users/${encodeURIComponent(username)}/contributions${qs}`, {
           headers: { 'User-Agent': 'ipdc-discord-bot' },
+          signal: AbortSignal.timeout(10_000),
         });
         if (!res.ok) {
           throw new Error(`Public profile fetch failed with HTTP ${res.status}`);
@@ -202,7 +230,11 @@ export class GitHubClient {
             }
           }
         }
-        for (const [id, entry] of dayMap) {
+        const inRangeEntries = [...dayMap.entries()].filter(([, d]) => (!fromDate || d.date >= fromDate) && (!toDate || d.date <= toDate));
+        if (!inRangeEntries.length) {
+          throw new Error(`Public profile contribution calendar contained no matching dates${fromDate && toDate ? ` for ${fromDate}..${toDate}` : ''}`);
+        }
+        for (const [id, entry] of inRangeEntries) {
           if (entry.count !== null) {
             // Valid tooltip provided exact count
             if (entry.count === 0 && entry.level !== null && entry.level > 0) {
@@ -219,10 +251,7 @@ export class GitHubClient {
           // entry.level === 0 and tooltip missing: safe to remain 0
           entry.count = 0;
         }
-        const fromDate = from ? from.slice(0, 10) : null;
-        const toDate = to ? to.slice(0, 10) : null;
-        const allDays = [...dayMap.values()].map((d) => ({ date: d.date, count: d.count })).sort((a, b) => a.date.localeCompare(b.date));
-        const filteredDays = allDays.filter((d) => (!fromDate || d.date >= fromDate) && (!toDate || d.date <= toDate));
+        const filteredDays = inRangeEntries.map(([, d]) => ({ date: d.date, count: d.count })).sort((a, b) => a.date.localeCompare(b.date));
         const total = filteredDays.reduce((sum, d) => sum + d.count, 0);
         return { total, days: filteredDays };
       } catch (fallbackErr) {

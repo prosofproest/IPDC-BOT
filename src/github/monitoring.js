@@ -5,12 +5,81 @@ import { KEYS } from '../core/structure.js';
 import { BRAND } from '../config/constants.js';
 import { bar, button, embed, row } from '../ui.js';
 import { Activity } from './activity.js';
-import { renderHeatmaps } from './render.js';
+import { monthGridDays, renderHeatmaps } from './render.js';
 import { pmGithubActivityIntroPayload } from '../core/workspace.js';
 
 const log = createLogger('monitoring');
 const DAY = 86400000;
 const NOTE = 'Activity counts are evidence of GitHub activity, not a definitive productivity score.';
+export const HEATMAP_START_MONTH = '2026-11';
+
+export function isoIST(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (t) => parts.find((p) => p.type === t)?.value;
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  return `${get('year')}-${get('month')}-${get('day')}T${hh}:${get('minute')}:${get('second')}+05:30`;
+}
+
+export function monthKeyIST(date = new Date()) {
+  return dayKeyIST(date).slice(0, 7);
+}
+
+export function monthBounds(monthKey) {
+  const info = monthGridDays(monthKey);
+  const fromDate = `${info.month}-01`;
+  const toDate = `${info.month}-${String(info.daysInMonth).padStart(2, '0')}`;
+  return {
+    ...info,
+    fromDate,
+    toDate,
+    from: `${fromDate}T00:00:00+05:30`,
+    to: `${toDate}T23:59:59+05:30`,
+    label: `${info.monthName} ${info.year}`,
+    shortLabel: `${info.shortMonth} 1–${info.daysInMonth}, ${info.year}`,
+  };
+}
+
+export function monthsBetween(startMonth, endMonth) {
+  const s = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(startMonth || ''));
+  const e = /^(\d{4})-(0[1-9]|1[0-2])$/.exec(String(endMonth || ''));
+  if (!s || !e) throw new Error(`Invalid month range: ${startMonth}..${endMonth}`);
+  let sy = Number(s[1]);
+  let sm = Number(s[2]);
+  const ey = Number(e[1]);
+  const em = Number(e[2]);
+  if (sy > ey || (sy === ey && sm > em)) return [`${e[1]}-${e[2]}`];
+  const out = [];
+  while (sy < ey || (sy === ey && sm <= em)) {
+    out.push(`${String(sy).padStart(4, '0')}-${String(sm).padStart(2, '0')}`);
+    sm++;
+    if (sm > 12) { sm = 1; sy++; }
+  }
+  return out;
+}
+
+function mergeMonthlyCals(monthlyData) {
+  const merged = new Map();
+  for (const mData of monthlyData || []) {
+    for (const [id, v] of mData.cals || []) {
+      const cur = merged.get(id) || { username: v.username, source: v.source, total: 0, counts: new Map() };
+      for (const [d, n] of v.counts || []) {
+        cur.counts.set(d, n);
+        cur.total += n;
+      }
+      merged.set(id, cur);
+    }
+  }
+  return merged;
+}
 
 export class Monitoring {
   constructor(ctx) { this.ctx = ctx; this.running = null; this.debounce = new Map(); this.lastRun = null; this.reportStatus = new Map(); }
@@ -18,7 +87,12 @@ export class Monitoring {
 
   // ------------------------------------------------------------------ data
   async loadCalendars(members, weeks, snapshots = []) {
-    const out = new Map(); const from = new Date(Date.now() - (weeks * 7 + 7) * DAY).toISOString(); const to = new Date().toISOString();
+    const out = new Map();
+    const toDateObj = new Date();
+    const to = toDateObj.toISOString();
+    const rawFrom = new Date(toDateObj.getTime() - (weeks * 7 + 7) * DAY);
+    const jan1 = new Date(Date.UTC(toDateObj.getUTCFullYear(), 0, 1, 0, 0, 0));
+    const from = (rawFrom < jan1 ? jan1 : rawFrom).toISOString();
     const commitsByUser = new Map();
     for (const d of (snapshots || [])) if (d.ok) for (const c of (d.commits || [])) if (c.userId) (commitsByUser.get(c.userId) || commitsByUser.set(c.userId, []).get(c.userId)).push(c);
     await mapLimit(members, 4, async (m) => {
@@ -37,15 +111,147 @@ export class Monitoring {
     return out;
   }
 
-  async saveStats(cals) {
+  /** Fetch exact GitHub profile contributions for a single calendar month ('YYYY-MM') across all linked members. */
+  async loadMonthCalendars(members, monthKey, { savedCals = new Map(), now = new Date() } = {}) {
+    const { from, to, fromDate, toDate } = monthBounds(monthKey);
+    const isCurrentMonth = monthKey === monthKeyIST(now);
+    const todayIST = dayKeyIST(now);
+    const effectiveToDate = isCurrentMonth && todayIST < toDate ? todayIST : toDate;
+    const effectiveTo = isCurrentMonth
+      ? (now.getTime() < new Date(to).getTime() ? isoIST(now) : to)
+      : to;
+    const out = new Map();
+    for (const m of members) {
+      const username = m.github?.username;
+      if (!username) continue;
+      const prev = savedCals.get(m.id);
+      if (prev && prev.username?.toLowerCase() === username.toLowerCase()) {
+        const clampedCounts = new Map();
+        let clampedTotal = 0;
+        for (const [d, n] of prev.counts || []) {
+          if (d >= fromDate && d <= effectiveToDate && n > 0) {
+            clampedCounts.set(d, n);
+            clampedTotal += n;
+          }
+        }
+        out.set(m.id, { ...prev, total: clampedTotal, counts: clampedCounts });
+      }
+    }
+    let failedCount = 0;
+    await mapLimit(members, 4, async (m) => {
+      const username = m.github?.username;
+      if (!username) return;
+      try {
+        const cal = await this.c.github.contributionCalendar(username, from, effectiveTo);
+        const counts = new Map();
+        let total = 0;
+        for (const d of cal.days || []) {
+          if (d.date >= fromDate && d.date <= effectiveToDate && d.count > 0) {
+            counts.set(d.date, d.count);
+            total += d.count;
+          }
+        }
+        out.set(m.id, { username, source: 'github', total, counts, updatedAt: Date.now() });
+      } catch (e) {
+        failedCount++;
+        log.warn(`monthly calendar fetch failed for ${username} (${monthKey}): ${e.message}`);
+      }
+    });
+    return { cals: out, failedCount };
+  }
+
+  async saveMonthStats(monthKey, cals, { completed = false, finalizedAt = null, publishedFinal = false, publishedFinalAt = null } = {}) {
+    const members = {};
+    for (const [id, v] of cals) {
+      members[id] = {
+        username: v.username,
+        source: v.source || 'github',
+        total: v.total,
+        days: Object.fromEntries(v.counts || []),
+        updatedAt: v.updatedAt || Date.now(),
+      };
+    }
+    await this.c.store.set('stats', `heatmap:${monthKey}`, {
+      month: monthKey,
+      completed: Boolean(completed),
+      finalizedAt: completed ? (finalizedAt || Date.now()) : null,
+      publishedFinal: Boolean(publishedFinal),
+      publishedFinalAt: publishedFinal ? (publishedFinalAt || Date.now()) : null,
+      updatedAt: Date.now(),
+      members,
+    });
+  }
+
+  async loadMonthStats(monthKey) {
+    const s = await this.c.store.get('stats', `heatmap:${monthKey}`);
+    const out = new Map();
+    for (const [id, v] of Object.entries(s?.members || {})) {
+      out.set(id, { ...v, counts: new Map(Object.entries(v.days || {})) });
+    }
+    return {
+      month: monthKey,
+      completed: Boolean(s?.completed),
+      finalizedAt: s?.finalizedAt || null,
+      publishedFinal: Boolean(s?.publishedFinal),
+      publishedFinalAt: s?.publishedFinalAt || null,
+      updatedAt: s?.updatedAt || null,
+      cals: out,
+    };
+  }
+
+  async markMonthPublishedFinal(monthKey) {
+    await this.c.store.merge('stats', `heatmap:${monthKey}`, {
+      publishedFinal: true,
+      publishedFinalAt: Date.now(),
+    });
+  }
+
+  async syncMonthlyCalendars(members, { now = new Date(), startMonth = HEATMAP_START_MONTH } = {}) {
+    const currentMonth = monthKeyIST(now);
+    const months = monthsBetween(startMonth, currentMonth);
+    const monthlyData = [];
+    for (const mKey of months) {
+      const saved = await this.loadMonthStats(mKey);
+      const isPastMonth = mKey < currentMonth;
+      if (isPastMonth && saved.completed && saved.publishedFinal) {
+        monthlyData.push({ month: mKey, completed: true, publishedFinal: true, updatedAt: saved.updatedAt, cals: saved.cals });
+        continue;
+      }
+      if (isPastMonth && saved.completed && !saved.publishedFinal) {
+        monthlyData.push({ month: mKey, completed: true, publishedFinal: false, updatedAt: saved.updatedAt, cals: saved.cals });
+        continue;
+      }
+      const { cals, failedCount } = await this.loadMonthCalendars(members, mKey, { savedCals: saved.cals, now });
+      if (members.length > 0 && failedCount === members.length && saved.cals.size > 0) {
+        monthlyData.push({ month: mKey, completed: false, publishedFinal: false, updatedAt: saved.updatedAt, cals: saved.cals });
+        continue;
+      }
+      const completed = isPastMonth && failedCount === 0;
+      const nowMs = Date.now();
+      await this.saveMonthStats(mKey, cals, { completed, finalizedAt: completed ? nowMs : null, publishedFinal: false });
+      if (mKey === currentMonth) {
+        await this.saveStats(cals, { month: mKey });
+      }
+      monthlyData.push({ month: mKey, completed, publishedFinal: false, updatedAt: nowMs, cals });
+    }
+    return monthlyData;
+  }
+
+  async saveStats(cals, { month = monthKeyIST() } = {}) {
     const members = {};
     for (const [id, v] of cals) members[id] = { username: v.username, source: v.source, total: v.total, days: Object.fromEntries(v.counts) };
-    await this.c.store.set('stats', 'heatmap', { updatedAt: Date.now(), members });
+    await this.c.store.set('stats', 'heatmap', { month, updatedAt: Date.now(), members });
   }
   async loadStats() {
-    const s = await this.c.store.get('stats', 'heatmap'); const out = new Map();
-    for (const [id, v] of Object.entries(s?.members || {})) out.set(id, { ...v, counts: new Map(Object.entries(v.days || {})) });
-    return { updatedAt: s?.updatedAt || null, cals: out };
+    const s = await this.c.store.get('stats', 'heatmap');
+    if (s?.members) {
+      const out = new Map();
+      for (const [id, v] of Object.entries(s.members)) out.set(id, { ...v, counts: new Map(Object.entries(v.days || {})) });
+      return { month: s.month || monthKeyIST(), updatedAt: s.updatedAt || null, cals: out };
+    }
+    const curMonth = monthKeyIST();
+    const cur = await this.loadMonthStats(curMonth);
+    return { month: curMonth, updatedAt: cur.updatedAt, cals: cur.cals };
   }
 
   async names(ids) {
@@ -61,22 +267,117 @@ export class Monitoring {
   }
 
   // ------------------------------------------------------------------ payload builders
-  async heatmapPayload(cals, members, { page = 0, per = null, ephemeral = false } = {}) {
+  async heatmapPayload(cals, members, { page = 0, per = null, ephemeral = false, month = null } = {}) {
     const s = await this.c.state.settings(); const per_ = per ?? s.maxHeatmapMembersInline;
+    const targetMonth = month || monthKeyIST();
+    const bounds = monthBounds(targetMonth);
     const names = await this.names(members.map((m) => m.id));
     const ranked = members.filter((m) => cals.has(m.id)).sort((a, b) => cals.get(b.id).total - cals.get(a.id).total);
     const slice = ranked.slice(page * per_, page * per_ + per_);
     const rows = slice.map((m) => ({ label: names.get(m.id), sub: `github.com/${m.github.username}`, total: cals.get(m.id).total, counts: cals.get(m.id).counts }));
-    const png = renderHeatmaps(rows, { weeks: s.heatmapWeeks, note: NOTE });
+    const png = renderHeatmaps(rows, { month: targetMonth });
     const file = new AttachmentBuilder(png, { name: 'heatmaps.png' });
     const pages = Math.max(1, Math.ceil(ranked.length / per_));
-    const e = embed({ title: 'GITHUB CONTRIBUTION HEATMAPS', description: `${ranked.length} registered member${ranked.length === 1 ? '' : 's'}${ephemeral ? ` — page ${page + 1} of ${pages}` : pages > 1 ? ` — showing top ${per_}; use Browse Members for everyone` : ''}\nUpdated ${fmtIST(Date.now())} (refreshed daily at 9:00 PM IST)`, color: BRAND.accent, footer: NOTE });
+    const e = embed({ title: 'GITHUB CONTRIBUTION HEATMAPS', description: `${bounds.label} (${bounds.shortLabel}) — ${ranked.length} registered member${ranked.length === 1 ? '' : 's'}${ephemeral ? ` — page ${page + 1} of ${pages}` : pages > 1 ? ` — showing top ${per_}; use Browse Members for everyone` : ''}\nUpdated ${fmtIST(Date.now())} (refreshed daily at 9:00 PM IST)`, color: BRAND.accent, footer: null });
     e.setImage('attachment://heatmaps.png');
     const mem = new UserSelectMenuBuilder().setCustomId('gh:member').setPlaceholder('View a member’s recent commits');
     const components = ephemeral
       ? [row(button(`gh:browse:${page - 1}`, 'PREVIOUS', ButtonStyle.Secondary, page <= 0), button(`gh:browse:${page + 1}`, 'NEXT', ButtonStyle.Secondary, page >= pages - 1))]
       : [row(button('gh:browse:0', 'BROWSE MEMBERS', ButtonStyle.Primary), button('gh:mine', 'MY RECENT ACTIVITY')), row(mem)];
     return { embeds: [e], files: [file], components, hashExtra: sha(png) };
+  }
+
+  heatmapOverviewPayload(monthlyData, members) {
+    const lines = (monthlyData || []).map((mData) => {
+      const b = monthBounds(mData.month);
+      return `• **${b.label}** (${b.shortLabel}) — ${mData.completed ? 'Completed & preserved' : 'Current month (updated daily at 9:00 PM IST)'}`;
+    });
+    const mem = new UserSelectMenuBuilder().setCustomId('gh:member').setPlaceholder('View a member’s recent commits');
+    const e = embed({
+      title: 'GITHUB CONTRIBUTION HEATMAPS',
+      color: BRAND.accent,
+      description:
+        `${members.length} registered member${members.length === 1 ? '' : 's'} with linked GitHub profiles.\n` +
+        'Separate calendar-month heatmaps are displayed chronologically below.\n\n' +
+        (lines.join('\n') || 'No monthly heatmaps collected yet.'),
+      footer: null,
+    });
+    return {
+      embeds: [e],
+      components: [
+        row(button('gh:browse:0', 'BROWSE MEMBERS', ButtonStyle.Primary), button('gh:mine', 'MY RECENT ACTIVITY')),
+        row(mem),
+      ],
+    };
+  }
+
+  async monthlyHeatmapPayloads(monthKey, cals, members, { completed = false, updatedAt = Date.now(), per = null, now = new Date() } = {}) {
+    const s = await this.c.state.settings();
+    const per_ = Math.max(1, per ?? s.maxHeatmapMembersInline ?? 12);
+    const bounds = monthBounds(monthKey);
+    const isCurrentMonth = monthKey === monthKeyIST(now);
+    const todayIST = dayKeyIST(now);
+    const effectiveToDate = isCurrentMonth && todayIST < bounds.toDate ? todayIST : bounds.toDate;
+    const names = await this.names(members.map((m) => m.id));
+    const clampMonth = (cal) => {
+      const clampedCounts = new Map();
+      let sum = 0;
+      for (const [d, n] of cal?.counts || []) {
+        if (d >= bounds.fromDate && d <= effectiveToDate && n > 0) {
+          clampedCounts.set(d, n);
+          sum += n;
+        }
+      }
+      return { counts: clampedCounts, total: sum };
+    };
+    const ranked = members
+      .filter((m) => cals.has(m.id))
+      .map((m) => {
+        const clamped = clampMonth(cals.get(m.id));
+        return { m, counts: clamped.counts, monthTotal: clamped.total };
+      })
+      .sort((a, b) => b.monthTotal - a.monthTotal || (names.get(a.m.id) || '').localeCompare(names.get(b.m.id) || ''));
+
+    const slices = [];
+    for (let i = 0; i < Math.max(1, ranked.length); i += per_) {
+      slices.push(ranked.slice(i, i + per_));
+    }
+
+    const embedsAndFiles = slices.map((slice, idx) => {
+      const rows = slice.map(({ m, counts, monthTotal }) => ({
+        label: names.get(m.id),
+        sub: `github.com/${m.github.username}`,
+        total: monthTotal,
+        counts,
+      }));
+      const png = renderHeatmaps(rows, { month: monthKey });
+      const filename = `heatmaps-${monthKey}-${idx + 1}.png`;
+      const file = new AttachmentBuilder(png, { name: filename });
+      const startNum = idx * per_ + 1;
+      const endNum = idx * per_ + slice.length;
+      const statusText = completed ? 'Completed month (preserved)' : `Updated ${fmtIST(updatedAt)} (daily at 9:00 PM IST)`;
+      const rangeText = ranked.length > per_ ? `Showing members ${startNum}–${endNum} of ${ranked.length}` : `${ranked.length} member${ranked.length === 1 ? '' : 's'}`;
+      const e = embed({
+        title: `${bounds.label.toUpperCase()} (${bounds.shortLabel})`,
+        description: `${rangeText}\n${statusText}`,
+        color: BRAND.accent,
+        footer: null,
+      });
+      e.setImage(`attachment://${filename}`);
+      return { embed: e, file, hash: sha(png) };
+    });
+
+    // Discord allows up to 10 embeds & 10 file attachments per message.
+    const messagesOut = [];
+    for (let i = 0; i < embedsAndFiles.length; i += 10) {
+      const group = embedsAndFiles.slice(i, i + 10);
+      messagesOut.push({
+        embeds: group.map((g) => g.embed),
+        files: group.map((g) => g.file),
+        hashExtra: sha(group.map((g) => g.hash).join(':')),
+      });
+    }
+    return messagesOut;
   }
 
   leaderboardPayload(cals, members, names, days, { pms = [], snaps = [] } = {}) {
@@ -227,12 +528,26 @@ export class Monitoring {
     } catch (e) { log.warn('ai line failed', e); return null; }
   }
 
-  async publish(snaps, cals, { pmIds } = {}) {
+  async publish(snaps, cals, { pmIds, monthlyData = null, now = new Date() } = {}) {
     const { messages, state } = this.c; const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
     const s = await state.settings(); const names = await this.names(members.map((m) => m.id));
     if (!pmIds) {
       const pmsAll = await state.pms();
-      await messages.ensure('dash:heatmap', 'ch:github-contributions', await this.heatmapPayload(cals, members));
+      const monthsToRender = monthlyData || [{ month: monthKeyIST(now), completed: false, publishedFinal: false, updatedAt: Date.now(), cals }];
+      await messages.ensure('dash:heatmap', 'ch:github-contributions', this.heatmapOverviewPayload(monthsToRender, members));
+      for (const mData of monthsToRender) {
+        const payloads = await this.monthlyHeatmapPayloads(mData.month, mData.cals, members, { completed: mData.completed, updatedAt: mData.updatedAt, now });
+        for (let p = 0; p < payloads.length; p++) {
+          const msgKey = p === 0 ? `dash:heatmap:${mData.month}` : `dash:heatmap:${mData.month}:p${p + 1}`;
+          const reg = await this.c.store.get('registry', `msg:${msgKey}`);
+          const allowRefresh = !mData.publishedFinal || !reg;
+          await messages.ensure(msgKey, 'ch:github-contributions', payloads[p], { refresh: allowRefresh });
+        }
+        if (mData.completed && !mData.publishedFinal) {
+          await this.markMonthPublishedFinal(mData.month);
+          mData.publishedFinal = true;
+        }
+      }
       await messages.ensure('dash:leaderboard', 'ch:contribution-leaderboard', this.leaderboardPayload(cals, members, names, s.leaderboardDays, { pms: pmsAll, snaps }));
     }
     const ai = snaps.length ? await this.aiLine('server', { ok: true, repo: 'all PM repositories', commits: snaps.flatMap((d) => (d.ok ? d.commits : [])), pulls: snaps.flatMap((d) => (d.ok ? d.pulls : [])) }) : null;
@@ -265,9 +580,10 @@ export class Monitoring {
       const { state, store } = this.c; const s = await state.settings();
       const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
       const snaps = await this.c.activity.collectAll();
-      const cals = this.c.github.enabled ? await this.loadCalendars(members, s.heatmapWeeks, snaps) : new Map();
-      await this.saveStats(cals);
-      await this.publish(snaps, cals);
+      const now = new Date();
+      const monthlyData = await this.syncMonthlyCalendars(members, { now });
+      const cals = mergeMonthlyCals(monthlyData);
+      await this.publish(snaps, cals, { monthlyData, now });
       if (scheduled) { await this.inactivityAlerts(snaps, cals, s); await this.c.reports.runAll(snaps); }
       await store.set('jobs', 'daily', { lastRunAt: Date.now(), scheduled, ms: Date.now() - t0 });
       this.lastRun = Date.now(); this.c.health.record('job:refresh', true, `${Math.round((Date.now() - t0) / 1000)}s`);

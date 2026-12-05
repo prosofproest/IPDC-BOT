@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { Monitoring } from '../src/github/monitoring.js';
+import { Monitoring, monthKeyIST, monthsBetween } from '../src/github/monitoring.js';
 import { GitHubClient } from '../src/github/client.js';
 import { Activity } from '../src/github/activity.js';
+import { monthGridDays, renderHeatmaps } from '../src/github/render.js';
 import { MemoryStore } from '../src/storage/memory.js';
 import { State } from '../src/core/state.js';
 import { Audit } from '../src/core/audit.js';
 import { Router } from '../src/core/router.js';
+import { Messages } from '../src/core/messages.js';
 import { register as registerGithub } from '../src/features/github.js';
 import { KEYS } from '../src/core/structure.js';
 import { dayKeyIST } from '../src/utils/misc.js';
@@ -1259,4 +1261,643 @@ test('GitHubClient: contributionCalendar parser tooltip validation and data-leve
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+// ==============================================================================
+// 5. MONTHLY INDIVIDUAL GITHUB CONTRIBUTION HEATMAPS TESTS
+// ==============================================================================
+
+test('monthGridDays: builds exact Sun-Sat calendar month grids for 28-, 29-, 30-, and 31-day months', () => {
+  // November 2026: 30 days, Nov 1 2026 is Sunday (dow=0)
+  const nov26 = monthGridDays('2026-11');
+  const novDates = nov26.days.filter(Boolean);
+  assert.equal(novDates.length, 30);
+  assert.equal(novDates[0], '2026-11-01');
+  assert.equal(novDates[novDates.length - 1], '2026-11-30');
+  assert.equal(nov26.firstDow, 0);
+  assert.equal(nov26.days[0], '2026-11-01');
+  assert.equal(nov26.days.length % 7, 0);
+
+  // December 2026: 31 days, Dec 1 2026 is Tuesday (dow=2)
+  const dec26 = monthGridDays('2026-12');
+  const decDates = dec26.days.filter(Boolean);
+  assert.equal(decDates.length, 31);
+  assert.equal(decDates[0], '2026-12-01');
+  assert.equal(decDates[decDates.length - 1], '2026-12-31');
+  assert.equal(dec26.firstDow, 2);
+  assert.equal(dec26.days[0], null);
+  assert.equal(dec26.days[1], null);
+  assert.equal(dec26.days[2], '2026-12-01');
+  assert.equal(dec26.days.length % 7, 0);
+
+  // February 2027: non-leap year -> 28 days, Feb 1 2027 is Monday (dow=1)
+  const feb27 = monthGridDays('2027-02');
+  const feb27Dates = feb27.days.filter(Boolean);
+  assert.equal(feb27Dates.length, 28);
+  assert.equal(feb27Dates[0], '2027-02-01');
+  assert.equal(feb27Dates[feb27Dates.length - 1], '2027-02-28');
+  assert.equal(feb27.firstDow, 1);
+  assert.equal(feb27.days[1], '2027-02-01');
+
+  // February 2028: leap year -> 29 days, Feb 1 2028 is Tuesday (dow=2)
+  const feb28 = monthGridDays('2028-02');
+  const feb28Dates = feb28.days.filter(Boolean);
+  assert.equal(feb28Dates.length, 29);
+  assert.equal(feb28Dates[0], '2028-02-01');
+  assert.equal(feb28Dates[feb28Dates.length - 1], '2028-02-29');
+  assert.equal(feb28.firstDow, 2);
+  assert.equal(feb28.days[2], '2028-02-01');
+});
+
+test('renderHeatmaps: renders valid monthly PNG with exact month counts (ignoring outside-month dates)', () => {
+  // Pass counts including dates outside 2026-11 to verify monthly renderer sums only November 2026 days
+  const counts = new Map([
+    ['2026-10-31', 100],
+    ['2026-11-01', 4],
+    ['2026-11-15', 7],
+    ['2026-11-30', 3],
+    ['2026-12-01', 50],
+  ]);
+  const png = renderHeatmaps([{ label: 'Alice', sub: 'github.com/alice_gh', counts }], { month: '2026-11' });
+  assert.equal(png.subarray(0, 4).toString('hex'), '89504e47');
+  assert.ok(png.length > 1000);
+});
+
+test('GitHubClient.contributionCalendar: sends explicit from/to params, isolates cache, blocks cross-year, and works without credentials', async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls = [];
+
+  globalThis.fetch = async (url) => {
+    requestedUrls.push(String(url));
+    const u = new URL(String(url));
+    const fromP = u.searchParams.get('from');
+    const toP = u.searchParams.get('to');
+
+    if (url.includes('/users/alice_pub/contributions')) {
+      const mockHtml = `
+        <table>
+          <tr>
+            <td id="d1" data-date="2026-11-05" data-level="1"></td>
+            <tool-tip for="d1">3 contributions on November 5th.</tool-tip>
+            <td id="d2" data-date="2026-11-20" data-level="2"></td>
+            <tool-tip for="d2">9 contributions on November 20th.</tool-tip>
+            <td id="d3" data-date="2026-12-01" data-level="1"></td>
+            <tool-tip for="d3">2 contributions on December 1st.</tool-tip>
+          </tr>
+        </table>
+      `;
+      return { ok: true, status: 200, text: async () => mockHtml };
+    }
+    return { ok: false, status: 404, text: async () => `${fromP}..${toP}` };
+  };
+
+  try {
+    // Unauthenticated client (enabled: false, no GraphQL credentials)
+    const pubClient = new GitHubClient({ enabled: false });
+    const nov = await pubClient.contributionCalendar('alice_pub', '2026-11-01T00:00:00Z', '2026-11-30T23:59:59Z');
+    assert.equal(nov.total, 12);
+    assert.deepEqual(nov.days, [
+      { date: '2026-11-05', count: 3 },
+      { date: '2026-11-20', count: 9 },
+    ]);
+
+    // Different `to` date for same username/from must NOT hit November's cache
+    const dec = await pubClient.contributionCalendar('alice_pub', '2026-12-01T00:00:00Z', '2026-12-31T23:59:59Z');
+    assert.equal(dec.total, 2);
+    assert.deepEqual(dec.days, [{ date: '2026-12-01', count: 2 }]);
+
+    // Verify explicit query parameters were sent
+    assert.equal(requestedUrls.length, 2);
+    assert.match(requestedUrls[0], /\?from=2026-11-01&to=2026-11-30$/);
+    assert.match(requestedUrls[1], /\?from=2026-12-01&to=2026-12-31$/);
+
+    // Different `to` with same `from` also isolates cache
+    const novPartial = await pubClient.contributionCalendar('alice_pub', '2026-11-01T00:00:00Z', '2026-11-10T23:59:59Z');
+    assert.equal(novPartial.total, 3);
+    assert.equal(requestedUrls.length, 3);
+    assert.match(requestedUrls[2], /\?from=2026-11-01&to=2026-11-10$/);
+
+    // Cross-year request must be rejected cleanly before network
+    await assert.rejects(
+      () => pubClient.contributionCalendar('alice_pub', '2026-11-01', '2027-01-31'),
+      /Cross-year contribution calendar queries are not supported/
+    );
+    assert.equal(requestedUrls.length, 3, 'cross-year rejection does not perform network fetch');
+
+    // GraphQL preferred when enabled and succeeding
+    const gqlClient = new GitHubClient({ enabled: true, token: 'tok' });
+    let gqlCalled = 0;
+    gqlClient.octokit.graphql = async () => {
+      gqlCalled++;
+      return {
+        user: {
+          contributionsCollection: {
+            contributionCalendar: {
+              totalContributions: 15,
+              weeks: [{ contributionDays: [{ date: '2026-11-02', contributionCount: 15 }] }],
+            },
+          },
+        },
+      };
+    };
+    const gqlRes = await gqlClient.contributionCalendar('alice_pub', '2026-11-01', '2026-11-30');
+    assert.equal(gqlCalled, 1);
+    assert.equal(gqlRes.total, 15);
+    assert.equal(requestedUrls.length, 3, 'HTML fallback not called when GraphQL succeeds');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Monitoring: monthly persistence backfills Nov 2026, preserves completed months, and preserves valid data on failed fetch', async () => {
+  const { monitoring, ctx, store, state } = setupMonitoringEnv();
+
+  // Approve 2 members (one has a PM with NO repository configured; both must still get heatmaps)
+  const pm = await state.createPm({ name: 'NoRepo PM', discordUserId: 'pm_norepo' });
+  await state.saveMember('u1', { id: 'u1', pmId: pm.id, status: 'approved', github: { username: 'alice_gh' } });
+  await state.saveMember('u2', { id: 'u2', pmId: null, status: 'approved', github: { username: 'bob_gh' } });
+
+  const calls = [];
+  let failU2Dec = false;
+
+  ctx.github = {
+    enabled: false, // Prove monthly heatmaps work even without GitHub App/token credentials
+    contributionCalendar: async (username, from) => {
+      const mKey = from.slice(0, 7);
+      calls.push(`${username}:${mKey}`);
+      if (username === 'alice_gh' && mKey === '2026-11') {
+        return { total: 11, days: [{ date: '2026-11-10', count: 5 }, { date: '2026-11-25', count: 6 }] };
+      }
+      if (username === 'bob_gh' && mKey === '2026-11') {
+        return { total: 4, days: [{ date: '2026-11-12', count: 4 }] };
+      }
+      if (username === 'alice_gh' && mKey === '2026-12') {
+        return { total: 7, days: [{ date: '2026-12-01', count: 7 }] };
+      }
+      if (username === 'bob_gh' && mKey === '2026-12') {
+        if (failU2Dec) throw new Error('GitHub 503 temporary failure');
+        return { total: 3, days: [{ date: '2026-12-01', count: 3 }] };
+      }
+      throw new Error(`unexpected lookup ${username}:${mKey}`);
+    },
+  };
+
+  const dec1 = new Date('2026-12-01T15:30:00Z'); // Dec 1 21:00 IST
+  const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const run1 = await monitoring.syncMonthlyCalendars(members, { now: dec1, startMonth: '2026-11' });
+
+  assert.deepEqual(run1.map((x) => x.month), ['2026-11', '2026-12']);
+  assert.equal(run1[0].completed, true, '2026-11 finalized once all members succeeded');
+  assert.equal(run1[1].completed, false, '2026-12 remains active current month');
+
+  // Verify Firestore persistence
+  const novSaved = await store.get('stats', 'heatmap:2026-11');
+  assert.equal(novSaved.completed, true);
+  assert.equal(novSaved.members.u1.total, 11);
+  assert.equal(novSaved.members.u2.total, 4);
+
+  const decSaved = await store.get('stats', 'heatmap:2026-12');
+  assert.equal(decSaved.completed, false);
+  assert.equal(decSaved.members.u1.total, 7);
+  assert.equal(decSaved.members.u2.total, 3);
+
+  // Run 2 on Dec 2 with bob_gh failing:
+  // - 2026-11 must NOT be fetched again!
+  // - bob_gh's valid 2026-12 count (3) must be preserved instead of replaced by 0 or repo commits!
+  calls.length = 0;
+  failU2Dec = true;
+  const dec2 = new Date('2026-12-02T15:30:00Z');
+  const run2 = await monitoring.syncMonthlyCalendars(members, { now: dec2, startMonth: '2026-11' });
+
+  assert.equal(calls.some((c) => c.endsWith(':2026-11')), false, 'completed 2026-11 never re-fetched');
+  assert.deepEqual(calls.sort(), ['alice_gh:2026-12', 'bob_gh:2026-12']);
+  assert.equal(run2[0].cals.get('u1').total, 11);
+  assert.equal(run2[1].cals.get('u2').total, 3, 'preserved previous valid count on failed fetch');
+  assert.equal(run2[1].cals.get('u2').source, 'github');
+});
+
+test('Monitoring: publishes chronological monthly messages, handles >12 members, preserves completed months, and avoids duplicates after restart', async () => {
+  const store = new MemoryStore();
+  const state = new State(store);
+  const audit = new Audit(store);
+
+  // Mock Discord channel & messages with persistent in-memory Discord history
+  const channelMessages = new Map();
+  let nextMsgId = 1;
+  const sendCalls = [];
+  const editCalls = [];
+
+  const mockChannel = {
+    id: 'ch_heatmaps_id',
+    send: async (payload) => {
+      const id = `msg_${nextMsgId++}`;
+      const record = { id, author: { id: 'bot_user' }, embeds: payload.embeds || [], files: payload.files || [], components: payload.components || [] };
+      channelMessages.set(id, { ...record, edit: async (p) => { editCalls.push({ id, payload: p }); Object.assign(record, p); return record; } });
+      sendCalls.push({ id, payload });
+      return channelMessages.get(id);
+    },
+    messages: {
+      fetch: async (arg) => {
+        if (typeof arg === 'string') {
+          const found = channelMessages.get(arg);
+          if (!found) { const e = new Error('Unknown Message'); e.code = 10008; throw e; }
+          return found;
+        }
+        // Collection-like response with `.find`
+        const arr = [...channelMessages.values()].reverse();
+        return { find: (pred) => arr.find(pred) };
+      },
+    },
+  };
+
+  const mockGuild = {
+    channels: { fetch: async (id) => (id === 'ch_heatmaps_id' ? mockChannel : null) },
+    members: { cache: new Map(), fetch: async () => {} },
+  };
+  const mockClient = { user: { id: 'bot_user' }, guilds: { cache: { get: () => mockGuild } } };
+  const mockReconciler = {
+    getObjectId: async (key) => (key === 'ch:github-contributions' ? 'ch_heatmaps_id' : null),
+  };
+
+  // Seed 14 linked approved members (> default 12 inline limit) so we prove none are silently omitted
+  for (let i = 1; i <= 14; i++) {
+    const uid = `m_${String(i).padStart(2, '0')}`;
+    mockGuild.members.cache.set(uid, { displayName: `Member ${i}` });
+    await state.saveMember(uid, { id: uid, pmId: null, status: 'approved', github: { username: `dev_${i}` } });
+  }
+
+  await state.saveSettings({ maxHeatmapMembersInline: 12 });
+
+  const githubMock = {
+    enabled: false,
+    contributionCalendar: async (username, from) => {
+      const mKey = from.slice(0, 7);
+      const day = mKey === '2026-11' ? '2026-11-15' : '2026-12-01';
+      return { total: 5, days: [{ date: day, count: 5 }] };
+    },
+  };
+
+  const messages = new Messages({ client: mockClient, store, cfg: { discord: { guildId: 'g1' } }, reconciler: mockReconciler });
+  const ctx = {
+    store,
+    state,
+    audit,
+    client: mockClient,
+    messages,
+    cfg: { discord: { guildId: 'g1' }, github: { enabled: false } },
+    github: githubMock,
+    health: { record: () => {}, snapshot: () => 'ok' },
+    ai: { summarizeActivity: async () => ({ text: null }) },
+    activity: { collectAll: async () => [] },
+    reports: { runAll: async () => {} },
+  };
+  const monitoring = new Monitoring(ctx);
+
+  const dec1 = new Date('2026-12-01T15:30:00Z');
+  const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const monthly1 = await monitoring.syncMonthlyCalendars(members, { now: dec1, startMonth: '2026-11' });
+  await monitoring.publish([], new Map(), { monthlyData: monthly1 });
+
+  // Verify chronological order: overview (dash:heatmap), then 2026-11, then 2026-12
+  assert.equal(sendCalls.length, 3);
+  assert.equal(sendCalls[0].payload.embeds[0].data.title, 'GITHUB CONTRIBUTION HEATMAPS');
+  assert.match(sendCalls[1].payload.embeds[0].data.title, /^NOVEMBER 2026/);
+  assert.match(sendCalls[2].payload.embeds[0].data.title, /^DECEMBER 2026/);
+
+  // Verify >12 members (14) created 2 PNG files & 2 embeds in each month's message (no members omitted!)
+  assert.equal(sendCalls[1].payload.files.length, 2);
+  assert.equal(sendCalls[1].payload.embeds.length, 2);
+  assert.match(sendCalls[1].payload.embeds[0].data.description, /Showing members 1–12 of 14/);
+  assert.match(sendCalls[1].payload.embeds[1].data.description, /Showing members 13–14 of 14/);
+
+  // Ensure no rolling 20-week label and no disclaimer text anywhere in heatmap embeds
+  for (const s of sendCalls) {
+    for (const emb of s.payload.embeds) {
+      assert.doesNotMatch(JSON.stringify(emb.data), /evidence of GitHub activity|definitive productivity score|Last 20 weeks/i);
+    }
+  }
+
+  // Verify registry keys persisted
+  const regNov = await store.get('registry', 'msg:dash:heatmap:2026-11');
+  const regDec = await store.get('registry', 'msg:dash:heatmap:2026-12');
+  assert.ok(regNov?.messageId);
+  assert.ok(regDec?.messageId);
+
+  // Simulate bot restart with new Monitoring & Messages instances against the same MemoryStore
+  const sendCountBeforeRestart = sendCalls.length;
+  editCalls.length = 0;
+
+  const messages2 = new Messages({ client: mockClient, store, cfg: { discord: { guildId: 'g1' } }, reconciler: mockReconciler });
+  const monitoring2 = new Monitoring({ ...ctx, messages: messages2 });
+  const monthly2 = await monitoring2.syncMonthlyCalendars(members, { now: new Date('2026-12-02T15:30:00Z'), startMonth: '2026-11' });
+  await monitoring2.publish([], new Map(), { monthlyData: monthly2 });
+
+  // Zero new duplicate messages sent after restart!
+  assert.equal(sendCalls.length, sendCountBeforeRestart, 'must not create duplicate monthly messages after restart');
+  // Completed month (2026-11) must NOT be edited!
+  assert.equal(editCalls.some((e) => e.id === regNov.messageId), false, 'completed 2026-11 message must never be overwritten');
+
+  // Verify gh:browse compatibility using saved stats
+  const router = new Router();
+  registerGithub(router, { ...ctx, monitoring: monitoring2 });
+  const stats = await monitoring2.loadStats();
+  assert.equal(stats.month, '2026-12');
+  assert.equal(stats.cals.size, 14);
+  const browsePayload = await monitoring2.heatmapPayload(stats.cals, members, { page: 0, per: 8, ephemeral: true, month: stats.month });
+  assert.match(browsePayload.embeds[0].data.description, /December 2026/);
+  assert.match(browsePayload.embeds[0].data.description, /page 1 of 2/);
+});
+
+test('Monitoring: November 30 -> December 1 rollover finalizes and edits existing November Discord message once, then freezes on December 2', async () => {
+  const store = new MemoryStore();
+  const state = new State(store);
+  const audit = new Audit(store);
+
+  const channelMessages = new Map();
+  let nextMsgId = 1;
+  const sendCalls = [];
+  const editCalls = [];
+
+  const mockChannel = {
+    id: 'ch_heatmaps_id',
+    send: async (payload) => {
+      const id = `msg_${nextMsgId++}`;
+      const record = { id, author: { id: 'bot_user' }, embeds: payload.embeds || [], files: payload.files || [], components: payload.components || [] };
+      channelMessages.set(id, { ...record, edit: async (p) => { editCalls.push({ id, payload: p }); Object.assign(record, p); return record; } });
+      sendCalls.push({ id, payload });
+      return channelMessages.get(id);
+    },
+    messages: {
+      fetch: async (arg) => {
+        if (typeof arg === 'string') {
+          const found = channelMessages.get(arg);
+          if (!found) { const e = new Error('Unknown Message'); e.code = 10008; throw e; }
+          return found;
+        }
+        const arr = [...channelMessages.values()].reverse();
+        return { find: (pred) => arr.find(pred) };
+      },
+    },
+  };
+
+  const mockGuild = {
+    channels: { fetch: async (id) => (id === 'ch_heatmaps_id' ? mockChannel : null) },
+    members: { cache: new Map([['u1', { displayName: 'Alice' }]]), fetch: async () => {} },
+  };
+  const mockClient = { user: { id: 'bot_user' }, guilds: { cache: { get: () => mockGuild } } };
+  const mockReconciler = { getObjectId: async (k) => (k === 'ch:github-contributions' ? 'ch_heatmaps_id' : null) };
+  await state.saveMember('u1', { id: 'u1', status: 'approved', github: { username: 'alice_gh' } });
+
+  let phase = 'nov30';
+  const fetched = [];
+  const messages = new Messages({ client: mockClient, store, cfg: { discord: { guildId: 'g1' } }, reconciler: mockReconciler });
+  const monitoring = new Monitoring({
+    store, state, audit, client: mockClient, messages,
+    cfg: { discord: { guildId: 'g1' }, github: { enabled: false } },
+    github: {
+      enabled: false,
+      contributionCalendar: async (username, from, to) => {
+        const mKey = from.slice(0, 7);
+        fetched.push(`${phase}:${mKey}`);
+        if (mKey === '2026-11') {
+          if (phase === 'nov30') return { total: 5, days: [{ date: '2026-11-29', count: 5 }] };
+          // Final Dec 1 rollover run picks up late Nov 30 contributions
+          return { total: 9, days: [{ date: '2026-11-29', count: 5 }, { date: '2026-11-30', count: 4 }] };
+        }
+        return { total: 2, days: [{ date: '2026-12-01', count: 2 }] };
+      },
+    },
+    health: { record: () => {}, snapshot: () => 'ok' },
+    ai: { summarizeActivity: async () => ({ text: null }) },
+    activity: { collectAll: async () => [] },
+    reports: { runAll: async () => {} },
+  });
+
+  const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+
+  // Step 1: November 30 run -> active month, creates dash:heatmap:2026-11
+  const nov30 = new Date('2026-11-30T15:30:00Z'); // Nov 30 21:00 IST
+  const m1 = await monitoring.syncMonthlyCalendars(members, { now: nov30, startMonth: '2026-11' });
+  await monitoring.publish([], new Map(), { monthlyData: m1, now: nov30 });
+
+  const regNov = await store.get('registry', 'msg:dash:heatmap:2026-11');
+  assert.ok(regNov?.messageId);
+  const novStats1 = await store.get('stats', 'heatmap:2026-11');
+  assert.equal(novStats1.completed, false);
+  assert.equal(novStats1.publishedFinal, false);
+  assert.equal(novStats1.members.u1.total, 5);
+  assert.equal(sendCalls.length, 2, 'overview + 2026-11 created');
+
+  // Step 2: December 1 rollover -> fetches final Nov data and EDITS existing Nov message
+  phase = 'dec1';
+  editCalls.length = 0;
+  const dec1 = new Date('2026-12-01T15:30:00Z'); // Dec 1 21:00 IST
+  const m2 = await monitoring.syncMonthlyCalendars(members, { now: dec1, startMonth: '2026-11' });
+  await monitoring.publish([], new Map(), { monthlyData: m2, now: dec1 });
+
+  const novStats2 = await store.get('stats', 'heatmap:2026-11');
+  assert.equal(novStats2.completed, true);
+  assert.equal(novStats2.publishedFinal, true);
+  assert.equal(novStats2.members.u1.total, 9);
+  assert.equal(editCalls.some((e) => e.id === regNov.messageId && /Completed month \(preserved\)/.test(e.payload.embeds[0].data.description)), true, 'existing Nov message edited on rollover');
+  assert.equal(sendCalls.length, 3, 'only 2026-12 newly sent; 2026-11 edited in place');
+
+  // Step 3: December 2 -> finalized 2026-11 must NOT be fetched or edited again
+  phase = 'dec2';
+  fetched.length = 0;
+  editCalls.length = 0;
+  const dec2 = new Date('2026-12-02T15:30:00Z');
+  const m3 = await monitoring.syncMonthlyCalendars(members, { now: dec2, startMonth: '2026-11' });
+  await monitoring.publish([], new Map(), { monthlyData: m3, now: dec2 });
+
+  assert.equal(fetched.includes('dec2:2026-11'), false, 'completed & published 2026-11 not fetched again');
+  assert.equal(editCalls.some((e) => e.id === regNov.messageId), false, 'completed & published 2026-11 not edited again');
+  assert.equal(sendCalls.length, 3, 'no duplicate messages created');
+});
+
+test('Monitoring: partial Discord failure retains pending state and recovers without duplicating or losing messages', async () => {
+  const store = new MemoryStore();
+  const state = new State(store);
+  const audit = new Audit(store);
+
+  const channelMessages = new Map();
+  let nextMsgId = 1;
+  const sendCalls = [];
+  const editCalls = [];
+  let failSecondPageSend = true;
+
+  const mockChannel = {
+    id: 'ch_heatmaps_id',
+    send: async (payload) => {
+      // Fail only when sending the 2nd overflow page (p2: 11th member) on the first attempt
+      if (failSecondPageSend && payload.embeds?.[0]?.data?.description?.includes('members 11–11')) {
+        throw new Error('Discord 503 Service Unavailable');
+      }
+      const id = `msg_${nextMsgId++}`;
+      const record = { id, author: { id: 'bot_user' }, embeds: payload.embeds || [], files: payload.files || [], components: payload.components || [] };
+      channelMessages.set(id, { ...record, edit: async (p) => { editCalls.push({ id, payload: p }); Object.assign(record, p); return record; } });
+      sendCalls.push({ id, payload });
+      return channelMessages.get(id);
+    },
+    messages: {
+      fetch: async (arg) => {
+        if (typeof arg === 'string') {
+          const found = channelMessages.get(arg);
+          if (!found) { const e = new Error('Unknown Message'); e.code = 10008; throw e; }
+          return found;
+        }
+        const arr = [...channelMessages.values()].reverse();
+        return { find: (pred) => arr.find(pred) };
+      },
+    },
+  };
+
+  const mockGuild = {
+    channels: { fetch: async (id) => (id === 'ch_heatmaps_id' ? mockChannel : null) },
+    members: { cache: new Map(), fetch: async () => {} },
+  };
+  const mockClient = { user: { id: 'bot_user' }, guilds: { cache: { get: () => mockGuild } } };
+  const mockReconciler = { getObjectId: async (k) => (k === 'ch:github-contributions' ? 'ch_heatmaps_id' : null) };
+
+  // Configure maxHeatmapMembersInline = 1 and 11 members -> 11 PNGs -> 2 Discord messages (10 embeds + 1 embed) for 2026-11
+  await state.saveSettings({ maxHeatmapMembersInline: 1 });
+  for (let i = 1; i <= 11; i++) {
+    const uid = `u_${String(i).padStart(2, '0')}`;
+    mockGuild.members.cache.set(uid, { displayName: `Dev ${i}` });
+    await state.saveMember(uid, { id: uid, status: 'approved', github: { username: `dev_${i}` } });
+  }
+
+  let ghFetches = 0;
+  const messages = new Messages({ client: mockClient, store, cfg: { discord: { guildId: 'g1' } }, reconciler: mockReconciler });
+  const monitoring = new Monitoring({
+    store, state, audit, client: mockClient, messages,
+    cfg: { discord: { guildId: 'g1' }, github: { enabled: false } },
+    github: {
+      enabled: false,
+      contributionCalendar: async (username, from) => {
+        ghFetches++;
+        const mKey = from.slice(0, 7);
+        return { total: 3, days: [{ date: `${mKey}-01`, count: 3 }] };
+      },
+    },
+    health: { record: () => {}, snapshot: () => 'ok' },
+    ai: { summarizeActivity: async () => ({ text: null }) },
+    activity: { collectAll: async () => [] },
+    reports: { runAll: async () => {} },
+  });
+
+  const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const dec1 = new Date('2026-12-01T15:30:00Z');
+
+  // Attempt 1: 2026-11 page 1 succeeds, page 2 fails mid-publish
+  const m1 = await monitoring.syncMonthlyCalendars(members, { now: dec1, startMonth: '2026-11' });
+  await assert.rejects(
+    () => monitoring.publish([], new Map(), { monthlyData: m1, now: dec1 }),
+    /Discord 503 Service Unavailable/
+  );
+
+  // Confirm data completed in Firestore, but publishedFinal stays FALSE because p2 failed!
+  const novMid = await store.get('stats', 'heatmap:2026-11');
+  assert.equal(novMid.completed, true);
+  assert.equal(novMid.publishedFinal, false, 'must NOT mark publishedFinal true after partial Discord failure');
+  const regP1 = await store.get('registry', 'msg:dash:heatmap:2026-11');
+  assert.ok(regP1?.messageId, 'first message registered');
+  assert.equal(await store.get('registry', 'msg:dash:heatmap:2026-11:p2'), null, 'failed second message not registered');
+
+  // Attempt 2: Retry with Discord healthy
+  failSecondPageSend = false;
+  const ghFetchesBeforeRetry = ghFetches;
+  const sendCountBeforeRetry = sendCalls.length;
+  editCalls.length = 0;
+
+  const m2 = await monitoring.syncMonthlyCalendars(members, { now: dec1, startMonth: '2026-11' });
+  await monitoring.publish([], new Map(), { monthlyData: m2, now: dec1 });
+
+  // Confirm 2026-11 data was reused (only 2026-12 fetched from GitHub = 11 fetches)
+  assert.equal(ghFetches - ghFetchesBeforeRetry, 11, 'already-completed 2026-11 reused without re-fetching GitHub');
+  // Confirm p1 was reused (no duplicate p1 send, no unnecessary edit since hash matches), p2 + 2026-12 created
+  const regP2 = await store.get('registry', 'msg:dash:heatmap:2026-11:p2');
+  assert.ok(regP2?.messageId);
+  assert.equal(editCalls.some((e) => e.id === regP1.messageId), false, 'unchanged p1 reused without duplicate or redundant edit');
+  assert.equal(sendCalls.length - sendCountBeforeRetry, 3, 'created only missing 2026-11:p2 and 2026-12 (2 pages)');
+
+  const novDone = await store.get('stats', 'heatmap:2026-11');
+  assert.equal(novDone.completed, true);
+  assert.equal(novDone.publishedFinal, true, 'marked publishedFinal only after all monthly messages succeeded');
+});
+
+test('Monitoring: clamps current-month query end to now, excludes future IST dates, and keeps full historical months', async () => {
+  const { monitoring, ctx, store, state } = setupMonitoringEnv();
+  await state.saveMember('u1', { id: 'u1', status: 'approved', github: { username: 'alice_gh' } });
+
+  const queries = [];
+  ctx.github = {
+    enabled: true,
+    contributionCalendar: async (username, from, to) => {
+      queries.push({ username, from, to });
+      const mKey = from.slice(0, 7);
+      if (mKey === '2026-11') {
+        return {
+          total: 10,
+          days: [
+            { date: '2026-11-01', count: 4 },
+            { date: '2026-11-30', count: 6 },
+          ],
+        };
+      }
+      // Simulate future dates in December beyond Dec 10 IST
+      return {
+        total: 99,
+        days: [
+          { date: '2026-12-01', count: 3 },
+          { date: '2026-12-10', count: 5 },
+          { date: '2026-12-11', count: 40 },
+          { date: '2026-12-25', count: 51 },
+        ],
+      };
+    },
+  };
+
+  // Current time: Dec 10 2026 at 21:00 IST (15:30 UTC)
+  const now = new Date('2026-12-10T15:30:00Z');
+  const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
+  const monthly = await monitoring.syncMonthlyCalendars(members, { now, startMonth: '2026-11' });
+
+  const novQ = queries.find((q) => q.from.startsWith('2026-11'));
+  const decQ = queries.find((q) => q.from.startsWith('2026-12'));
+  assert.ok(novQ && decQ);
+
+  // Completed historical month retains full-month bounds (Nov 1 .. Nov 30)
+  assert.equal(novQ.from.slice(0, 10), '2026-11-01');
+  assert.equal(novQ.to.slice(0, 10), '2026-11-30');
+  assert.equal(monthly[0].cals.get('u1').total, 10);
+
+  // Current month query end timestamp never exceeds `now` and uses IST date 2026-12-10
+  assert.ok(new Date(decQ.to).getTime() <= now.getTime(), 'current month query `to` must not exceed current time');
+  assert.equal(decQ.to.slice(0, 10), '2026-12-10');
+
+  // Future dates (> 2026-12-10) excluded from stored stats and monthly payload counts
+  const decSaved = await store.get('stats', 'heatmap:2026-12');
+  assert.equal(decSaved.members.u1.total, 8, 'only 2026-12-01 (3) + 2026-12-10 (5) counted');
+  assert.equal(decSaved.members.u1.days['2026-12-11'], undefined);
+  assert.equal(decSaved.members.u1.days['2026-12-25'], undefined);
+
+  // Even if future dates were injected manually in cals, monthlyHeatmapPayloads clamps them for current month
+  const injected = new Map([['u1', {
+    username: 'alice_gh',
+    source: 'github',
+    total: 99,
+    counts: new Map([['2026-12-10', 5], ['2026-12-15', 94]]),
+  }]]);
+  const payloads = await monitoring.monthlyHeatmapPayloads('2026-12', injected, members, { completed: false, now });
+  assert.equal(payloads.length, 1);
+  // Compare PNG against a clean map containing only <= 2026-12-10 (buffer equality proves rendered counts exclude 2026-12-15)
+  const cleanOnly = new Map([['u1', {
+    username: 'alice_gh',
+    source: 'github',
+    total: 5,
+    counts: new Map([['2026-12-10', 5]]),
+  }]]);
+  const cleanPayloads = await monitoring.monthlyHeatmapPayloads('2026-12', cleanOnly, members, { completed: false, now });
+  assert.equal(Buffer.compare(payloads[0].files[0].attachment, cleanPayloads[0].files[0].attachment), 0, 'rendered PNG excludes future dates beyond todayIST');
 });

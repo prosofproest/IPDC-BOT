@@ -49,9 +49,9 @@ export function register(router, ctx) {
 
   router.button('gh:browse', async (i, [p]) => {
     const page = Math.max(0, Number(p) || 0);
-    const { cals } = await ctx.monitoring.loadStats();
+    const { cals, month } = await ctx.monitoring.loadStats();
     const members = (await state.members()).filter((m) => m.github?.username && m.status === 'approved');
-    const payload = await ctx.monitoring.heatmapPayload(cals, members, { page, per: 8, ephemeral: true });
+    const payload = await ctx.monitoring.heatmapPayload(cals, members, { page, per: 8, ephemeral: true, month });
     delete payload.hashExtra;
     if (i.message?.flags?.has?.(64)) return i.update({ ...payload, attachments: [] });
     await i.deferReply({ flags: 64 });
